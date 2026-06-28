@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from rich.markup import escape as rich_escape
 from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
@@ -33,8 +34,8 @@ from textual.widgets import (
 from . import core
 from . import pretty
 
-# Live-follow poll interval (seconds). Fast enough for tmux side-by-side use.
-LIVE_POLL_INTERVAL = float(os.environ.get("GROK_ALT_POLL_INTERVAL", "1.0"))
+# Live-follow poll interval (seconds). Slightly gentler default — full chat remounts are expensive.
+LIVE_POLL_INTERVAL = float(os.environ.get("GROK_ALT_POLL_INTERVAL", "1.5"))
 
 
 class HelpScreen(ModalScreen[None]):
@@ -57,7 +58,7 @@ class HelpScreen(ModalScreen[None]):
   ↑/↓ then Enter  Jump chat view to that prompt + following reply
   Click a row     Same jump (no more scrolling the whole log)
   List scrolls    All turns are selectable (scroll with ↑/↓ or mouse)
-  d / D           Export selected turn → ~/grok-turn-exports (md + artifact files)
+  d / D           Export selected turn → ~/grok-turn-exports (full tools; blocked if turn still running)
 
 [b]Chat · tools (click to expand)[/b]
   Each tool is a clickable row (▸ title) — click to open/close details.
@@ -81,10 +82,10 @@ class HelpScreen(ModalScreen[None]):
   e/x · E/X      Expand one tool / all tools (works without clicking chat)
   [ / ]          Move tool focus in chat
   f              Toggle live auto-follow (on by default)
-  q / Ctrl+C     Quit
+  q / Ctrl+C     Quit (in tmux: ends whole grok-alt session → back to shell)
 
-[dim]Live mode polls session files every ~1s so tmux traces update while you chat.
-Press r anytime for a full refresh. Official Grok UI: g / c / R.[/dim]
+[dim]Live mode polls session files so traces update while you chat.
+Select a prompt to scroll there and expand that turn's tools. Official Grok: g / c / R.[/dim]
 """,
                 id="help-body",
             ),
@@ -105,7 +106,7 @@ class GrokAltApp(App):
     CSS = """
     Screen { background: #0d1117; width: 100%; height: 100%; }
 
-    /* Sidebar shrinks on narrow tmux panes so main content stays usable */
+
     #sidebar {
         width: 30%;
         min-width: 18;
@@ -120,21 +121,12 @@ class GrokAltApp(App):
         overflow-x: auto;
     }
 
-    #session-filter {
-        margin: 0 1;
-        dock: top;
-    }
-
-    #session-list {
-        height: 1fr;
-    }
+    #session-filter { margin: 0 1; dock: top; }
+    #session-list { height: 1fr; }
 
     ListView { background: #161b22; }
     ListItem { padding: 0 1; }
     ListItem.--highlight { background: #1c2d41; }
-
-    .sess-title { color: #e6edf3; }
-    .sess-meta { color: #8b949e; text-style: dim; }
 
     #status-line {
         dock: bottom;
@@ -147,7 +139,6 @@ class GrokAltApp(App):
     TabbedContent { height: 1fr; width: 100%; }
     TabPane { width: 100%; height: 1fr; }
 
-    /* Prevent horizontal run-off in narrow panes (tmux left column) */
     RichLog {
         background: #0d1117;
         color: #e6edf3;
@@ -160,9 +151,6 @@ class GrokAltApp(App):
         overflow-x: auto;
     }
 
-    /* Chat tab: prompt index (top) + full conversation (bottom)
-       Fixed height + 1fr ListView so ALL prompts are scrollable/selectable.
-       height:auto + max-height was clipping the last 1–2 rows (tmux bug). */
     #chat-pane { height: 1fr; width: 100%; }
     #prompt-nav-wrap {
         height: 14;
@@ -180,7 +168,6 @@ class GrokAltApp(App):
         background: #21262d;
         dock: top;
     }
-
     #prompt-nav {
         height: 1fr;
         min-height: 6;
@@ -202,17 +189,8 @@ class GrokAltApp(App):
         border-bottom: solid #30363d;
         overflow-x: auto;
     }
-    #chat-toolbar Button {
-        margin: 0 1 0 0;
-        min-width: 12;
-        max-width: 22;
-    }
-    #chat-toolbar-hint {
-        color: #8b949e;
-        padding: 0 1;
-        width: 1fr;
-        min-width: 0;
-    }
+    #chat-toolbar Button { margin: 0 1 0 0; min-width: 12; max-width: 22; }
+    #chat-toolbar-hint { color: #8b949e; padding: 0 1; width: 1fr; min-width: 0; }
     #chat-stream {
         height: 1fr;
         width: 100%;
@@ -224,12 +202,7 @@ class GrokAltApp(App):
         overflow-x: hidden;
         overflow-y: auto;
     }
-    #chat-stream .chat-block {
-        width: 100%;
-        max-width: 100%;
-        margin: 0 0 1 0;
-        padding: 0 1;
-    }
+    #chat-stream .chat-block { width: 100%; max-width: 100%; margin: 0 0 1 0; padding: 0 1; }
     #chat-stream .chat-user {
         width: 100%;
         background: #12261e;
@@ -244,11 +217,7 @@ class GrokAltApp(App):
         padding: 0 1;
         margin-bottom: 1;
     }
-    #chat-stream .chat-system {
-        width: 100%;
-        color: #8b949e;
-        margin: 0 0 1 0;
-    }
+    #chat-stream .chat-system { width: 100%; color: #8b949e; margin: 0 0 1 0; }
     #chat-stream Collapsible {
         width: 100%;
         max-width: 100%;
@@ -264,23 +233,15 @@ class GrokAltApp(App):
         color: #e6edf3;
         overflow: hidden;
     }
-    #chat-stream CollapsibleTitle:hover {
-        background: #30363d;
-        color: #f0e68c;
-    }
+    #chat-stream CollapsibleTitle:hover { background: #30363d; color: #f0e68c; }
     #chat-stream .tool-body {
         width: 100%;
         max-width: 100%;
         padding: 0 1 1 2;
         background: #0d1117;
     }
-    #chat-stream .chat-footer {
-        width: 100%;
-        color: #8b949e;
-        margin-top: 1;
-    }
+    #chat-stream .chat-footer { width: 100%; color: #8b949e; margin-top: 1; }
 
-    /* Diffs tab: file list + per-file changes */
     #diffs-pane { height: 1fr; width: 100%; }
     #diff-files-wrap {
         width: 32%;
@@ -289,20 +250,11 @@ class GrokAltApp(App):
         background: #161b22;
         border-right: solid #30363d;
     }
-    #diff-files-header {
-        height: 1;
-        padding: 0 1;
-        color: #8b949e;
-        background: #21262d;
-    }
+    #diff-files-header { height: 1; padding: 0 1; color: #8b949e; background: #21262d; }
     #diff-file-list { height: 1fr; background: #161b22; }
     #diff-file-list ListItem { padding: 0 1; height: 3; }
     #diff-file-list ListItem.--highlight { background: #1f3d2a; }
-    #diff-detail-wrap {
-        width: 1fr;
-        min-width: 20;
-        background: #0d1117;
-    }
+    #diff-detail-wrap { width: 1fr; min-width: 20; background: #0d1117; }
     #diff-detail-header {
         height: auto;
         min-height: 2;
@@ -312,12 +264,7 @@ class GrokAltApp(App):
         background: #21262d;
         border-bottom: solid #30363d;
     }
-    #diff-detail-scroll {
-        height: 1fr;
-        width: 100%;
-        padding: 0 1 1 1;
-        background: #0d1117;
-    }
+    #diff-detail-scroll { height: 1fr; width: 100%; padding: 0 1 1 1; background: #0d1117; }
     #diff-detail-body { width: 100%; }
 
     #help-dialog {
@@ -334,7 +281,8 @@ class GrokAltApp(App):
 
     # priority=True: work even when focus is on ListView / Input / RichLog (tmux UX)
     BINDINGS = [
-        Binding("q", "quit", "Quit", priority=True),
+        Binding("q", "quit_app", "Quit", priority=True),
+        Binding("ctrl+c", "quit_app", "Quit", show=False, priority=True),
         Binding("question_mark", "help", "Help", priority=True),
         Binding("r", "refresh", "Refresh", priority=True),
         Binding("f", "toggle_live", "Live", priority=True),
@@ -378,7 +326,9 @@ class GrokAltApp(App):
         self._tool_focus_idx: int = -1
         self._expand_session_id: str | None = None  # reset expand state on session switch
         self._rendering_chat = False
-        self._last_chat_fp = ""  # skip expensive chat rebuild when unchanged
+        self._last_chat_fp = ""  # session data fingerprint (not expand state)
+        self._last_chat_structure_sig = ""  # roles/tool ids — skip full remount when stable
+        self._chat_msgs: list[dict] = []  # last built message list (for in-place tool updates)
         self._diff_files: list[dict] = []  # session file changes for Diffs tab
         self._diff_by_id: dict[str, dict] = {}
         self._diff_selected_path: str | None = None
@@ -403,6 +353,58 @@ class GrokAltApp(App):
         self._prompt_nav_gen = 0
         self._populating_prompts = False
         self._pending_prompt_jump: int | None = None
+        self._last_prompt_nav_key: tuple | None = None  # skip ListView rebuild when unchanged
+        self._chat_mount_gen = 0  # unique prompt-/tool- ids across remounts
+
+    @staticmethod
+    def _safe_list_index(lv: ListView, index: int | None) -> None:
+        """Set ListView.index without crashing if children were rebuilt mid-event.
+
+        Textual raises ValueError: ListItem(id='pn…') is not in list when the
+        highlighted child was removed by a live refresh (left pane dies in tmux).
+        """
+        try:
+            if index is None:
+                try:
+                    lv.index = None  # type: ignore[assignment]
+                except Exception:
+                    pass
+                return
+            children = list(lv.children)
+            if not children:
+                return
+            idx = int(index)
+            if idx < 0 or idx >= len(children):
+                return
+            # Ensure target is still a direct child (stale widgets after clear)
+            target = children[idx]
+            if target not in lv.children:
+                return
+            lv.index = idx
+        except ValueError:
+            pass
+        except Exception:
+            pass
+
+    def _reset_list_view(self, lv: ListView) -> None:
+        """Drop all ListView children and clear highlight so no stale ListItem remains."""
+        try:
+            self._safe_list_index(lv, None)
+        except Exception:
+            pass
+        try:
+            lv.clear()
+        except Exception:
+            pass
+        for child in list(lv.children):
+            try:
+                child.remove()
+            except Exception:
+                pass
+        try:
+            self._safe_list_index(lv, None)
+        except Exception:
+            pass
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -480,7 +482,7 @@ class GrokAltApp(App):
         self._start_live_poll()
         self.set_status(
             f"GROK_HOME={core.GROK_HOME} · sessions={'ok' if core.SESSIONS_DIR.exists() else 'missing'} · "
-            f"live={'on' if self.live_follow else 'off'} · ? help · f toggle live · r refresh"
+            f"live={'on' if self.live_follow else 'off'} · ? help · q quit"
         )
 
     def _start_live_poll(self) -> None:
@@ -502,8 +504,48 @@ class GrokAltApp(App):
     def set_status(self, msg: str) -> None:
         self.query_one("#status-line", Static).update(msg)
 
+
     def action_help(self) -> None:
         self.push_screen(HelpScreen())
+
+    def action_quit_app(self) -> None:
+        """Leave the TUI; under grok-alt-tmux, kill that session so you return to the shell."""
+        self._shutdown_tmux_companion()
+        self.exit()
+
+    def _shutdown_tmux_companion(self) -> None:
+        """Kill the dedicated tmux session (default name ``grok-alt``) when quitting from inside it.
+
+        Set ``GROK_ALT_KILL_TMUX_ON_QUIT=0`` to only exit the TUI pane (old behaviour).
+        Standalone ``grok-alt`` outside tmux is unchanged.
+        """
+        if not os.environ.get("TMUX"):
+            return
+        if os.environ.get("GROK_ALT_KILL_TMUX_ON_QUIT", "1").lower() in ("0", "false", "no"):
+            return
+        session = os.environ.get("GROK_ALT_TMUX_SESSION", "grok-alt")
+        try:
+            cur = subprocess.run(
+                ["tmux", "display-message", "-p", "#S"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            cur_name = (cur.stdout or "").strip()
+        except Exception:
+            cur_name = ""
+        # Only kill our companion session, not a random tmux the user happened to run TUI in
+        if cur_name and cur_name != session:
+            return
+        try:
+            subprocess.Popen(
+                ["tmux", "kill-session", "-t", f"={session}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            pass
 
     def _ensure_chat_ready_for_tools(self) -> bool:
         """Switch to Chat tab and ensure tool list is built. Returns False if impossible."""
@@ -583,18 +625,6 @@ class GrokAltApp(App):
                     updated += 1
                 except Exception:
                     continue
-
-            # Keep cache in sync so live refresh doesn't immediately rebuild
-            sess_dir = self._sess_dir()
-            if sess_dir:
-                fp = core.session_fingerprint(sess_dir) or ""
-                if self.hide_tools_in_chat:
-                    fp += "|hide_tools"
-                if self._tools_expand_all:
-                    fp += "|expand_all"
-                else:
-                    fp += "|" + ",".join(sorted(self._tools_expanded)[:40])
-                self._last_chat_fp = fp
         finally:
             self._rendering_chat = False
 
@@ -603,6 +633,98 @@ class GrokAltApp(App):
             self.set_status(f"Collapsed {updated}/{n} tools — click any ▸ row to open one")
         else:
             self.set_status(f"Expanded {updated}/{n} tools — click a row or Collapse all to close")
+
+    def _tool_detail_renderable(self, msg: dict):
+        try:
+            return pretty.render_tool_detail(msg)
+        except Exception:
+            return self._tool_detail_markup(msg)
+
+    def _update_tool_collapsible(self, wid: str, msg: dict, *, tool_num: int = 1) -> bool:
+        """Refresh title + body of an existing tool Collapsible without destroying its chrome.
+
+        Textual's Collapsible owns a CollapsibleTitle child — never remove_children() on
+        the Collapsible itself or the ▶ header / toggle is gone.
+        """
+        if not wid:
+            return False
+        try:
+            col = self.query_one(f"#{wid}", Collapsible)
+        except Exception:
+            return False
+        try:
+            col.title = self._tool_collapsible_title(msg, tool_num=tool_num)
+        except Exception:
+            pass
+        detail = self._tool_detail_renderable(msg)
+        try:
+            body = col.query_one(".tool-body", Static)
+            body.update(detail)
+            return True
+        except Exception:
+            pass
+        # Body missing — mount only into Contents, never wipe CollapsibleTitle
+        try:
+            contents = col.query_one(Collapsible.Contents)
+            for child in list(contents.children):
+                try:
+                    child.remove()
+                except Exception:
+                    pass
+            contents.mount(Static(detail, classes="tool-body", markup=False, shrink=True))
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _chat_structure_sig(msgs: list[dict]) -> str:
+        """Cheap signature: when stable, live updates can patch tools in place (no remount)."""
+        parts: list[str] = []
+        tool_i = 0
+        for m in msgs:
+            role = m.get("role") or "?"
+            if role == "tool":
+                tool_i += 1
+                tid = m.get("tool_call_id") or f"i{tool_i}"
+                parts.append(
+                    f"t:{tid}:{m.get('status') or ''}:"
+                    f"{(m.get('summary') or '')[:64]}:{(m.get('label') or '')[:24]}"
+                )
+            elif role == "user":
+                t = m.get("text") or ""
+                parts.append(f"u:{len(t)}:{hash(t) & 0xFFFF:x}")
+            elif role in ("assistant", "agent"):
+                t = m.get("text") or ""
+                parts.append(f"a:{len(t)}:{hash(t) & 0xFFFF:x}")
+            elif role == "system":
+                parts.append(f"s:{(m.get('text') or '')[:40]}")
+            else:
+                parts.append(role)
+        return "|".join(parts)
+
+    def _patch_chat_tools_in_place(self, msgs: list[dict]) -> bool:
+        """Update tool titles/bodies without tearing down the chat widget tree."""
+        if self.hide_tools_in_chat:
+            return False
+        tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+        if len(tool_msgs) != len(self._chat_tools):
+            return False
+        for t, m in zip(self._chat_tools, tool_msgs):
+            tid = m.get("tool_call_id")
+            old_tid = (t.get("msg") or {}).get("tool_call_id")
+            if tid and old_tid and tid != old_tid:
+                return False
+            t["msg"] = m
+            wid = t.get("widget_id")
+            if not wid:
+                continue
+            if not self._update_tool_collapsible(wid, m, tool_num=int(t.get("num") or 1)):
+                return False
+        self._chat_msgs = msgs
+        prompts = [m.get("text") or "" for m in msgs if m.get("role") == "user"]
+        self._prompt_texts = prompts
+        self._render_prompt_nav(prompts)
+        return True
 
     @on(Collapsible.Expanded)
     def on_tool_collapsible_expanded(self, event: Collapsible.Expanded) -> None:
@@ -621,6 +743,8 @@ class GrokAltApp(App):
         for i, t in enumerate(self._chat_tools):
             if t.get("key") == key:
                 self._tool_focus_idx = i
+                # Refresh body from latest msg (title already on widget)
+                self._update_tool_collapsible(wid, t.get("msg") or {}, tool_num=int(t.get("num") or 1))
                 break
         try:
             label = getattr(event.collapsible, "title", None) or key
@@ -648,6 +772,7 @@ class GrokAltApp(App):
             }
         else:
             self._tools_expanded.discard(key)
+        # Do NOT remove Collapsible children — that destroys CollapsibleTitle (no header/toggle).
         try:
             self.set_status("Tool collapsed — click another ▸ row or use Expand all tools")
         except Exception:
@@ -789,8 +914,11 @@ class GrokAltApp(App):
             self._tools_expanded.clear()
             self._tool_focus_idx = -1
             self._last_chat_fp = ""
+            self._last_chat_structure_sig = ""
+            self._chat_msgs = []
             self._selected_prompt_index = None  # new session → re-resolve prompt for diffs
             self._diff_selected_path = None
+            self._last_prompt_nav_key = None  # force prompt ListView rebuild
 
     def action_show_tab(self, tab_id: str) -> None:
         tabs = self.query_one(TabbedContent)
@@ -840,16 +968,7 @@ class GrokAltApp(App):
         try:
             lv = self.query_one("#session-list", ListView)
             prev_sid = self.selected.get("id") if self.selected else None
-            # Remove children explicitly; clear() alone is not always enough under fast timers.
-            try:
-                lv.clear()
-            except Exception:
-                pass
-            for child in list(lv.children):
-                try:
-                    child.remove()
-                except Exception:
-                    pass
+            self._reset_list_view(lv)
             self._by_id.clear()
             self._list_gen += 1
             gen = self._list_gen
@@ -885,9 +1004,7 @@ class GrokAltApp(App):
             elif highlight_index is not None:
                 try:
                     self._suppress_select_event = True
-                    lv.index = highlight_index
-                except Exception:
-                    pass
+                    self._safe_list_index(lv, highlight_index)
                 finally:
                     self._suppress_select_event = False
         except Exception as e:
@@ -925,9 +1042,7 @@ class GrokAltApp(App):
             if isinstance(data, dict) and data.get("id") == target_sid:
                 try:
                     self._suppress_select_event = True
-                    lv.index = i
-                except Exception:
-                    pass
+                    self._safe_list_index(lv, i)
                 finally:
                     self._suppress_select_event = False
                 break
@@ -947,7 +1062,8 @@ class GrokAltApp(App):
 
     def _live_tick_inner(self, *, force: bool = False) -> None:
         try:
-            sessions = core.list_sessions()
+            # Light index for poll (no full line_count over every session file)
+            sessions = core.list_sessions_light() if not force else core.list_sessions()
         except Exception:
             return
         index_fp = core.sessions_index_fingerprint(sessions)
@@ -998,9 +1114,11 @@ class GrokAltApp(App):
             # (avoids remounting 100+ collapsibles every second → crash/freeze in tmux)
             try:
                 if session_changed or force:
+                    # Full panes + chat; chat still uses incremental patch when structure stable
                     self.load_selected_views(force=True)
                 else:
-                    self.render_logs()
+                    # Lightweight live tick: timeline/logs + incremental chat (no full remount storm)
+                    self.load_selected_views(force=False, chat_only_if_needed=True)
             except Exception:
                 pass
             live_tag = "LIVE" if self.live_follow else "paused"
@@ -1008,14 +1126,28 @@ class GrokAltApp(App):
             try:
                 self.set_status(
                     f"[{live_tag}] {sid[:8] if sid else '—'}… · {title} · "
-                    f"auto-refresh {LIVE_POLL_INTERVAL:.0f}s · click tools · r refresh"
+                    f"auto-refresh {LIVE_POLL_INTERVAL:.0f}s · expand tools · r refresh"
                 )
             except Exception:
                 pass
 
     @staticmethod
     def _escape(text: str) -> str:
-        return text.replace("[", "\\[")
+        """Escape for RichLog markup=True (tool titles often contain ``[`` / ``]``)."""
+        if text is None:
+            return ""
+        return rich_escape(str(text))
+
+    def _log_write(self, log: RichLog, line: str) -> None:
+        """Write to RichLog; never let a single bad line kill the app."""
+        try:
+            log.write(line)
+        except Exception:
+            try:
+                # Fallback: plain text, no markup interpretation
+                log.write(Text(str(line)))
+            except Exception:
+                pass
 
     @on(ListView.Selected, "#session-list")
     def on_session_selected(self, event: ListView.Selected) -> None:
@@ -1050,23 +1182,52 @@ class GrokAltApp(App):
                 self._last_unified_mtime_ns = core.UNIFIED_LOG.stat().st_mtime_ns
         except OSError:
             pass
-        # Guard each pane so one failure (e.g. huge chat remount) doesn't kill the app
-        for name, fn in (
+        # Heavy panes: skip on lightweight live ticks when only session files changed
+        # (chat handles its own incremental path). Force / session switch still paints all.
+        paint_all = force or not chat_only_if_needed
+        panes = (
             ("timeline", self.render_timeline),
             ("overview", self.render_overview),
             ("logs", self.render_logs),
             ("diffs", self.render_diffs),
-        ):
-            try:
-                fn()
-            except Exception as e:
+        )
+        if paint_all:
+            for name, fn in panes:
                 try:
-                    self.set_status(f"{name} render error: {type(e).__name__}")
+                    fn()
+                except Exception as e:
+                    try:
+                        self.set_status(f"{name} render error: {type(e).__name__}")
+                    except Exception:
+                        pass
+        else:
+            # Live: timeline + logs are cheap RichLog clears; skip overview/diffs unless on that tab
+            try:
+                tabs = self.query_one(TabbedContent)
+                active = tabs.active
+            except Exception:
+                active = "timeline"
+            try:
+                self.render_timeline()
+            except Exception:
+                pass
+            try:
+                self.render_logs()
+            except Exception:
+                pass
+            if active == "overview":
+                try:
+                    self.render_overview()
                 except Exception:
                     pass
-        # Chat is expensive (many collapsibles); only rebuild when data changed or forced
+            elif active == "diffs":
+                try:
+                    self.render_diffs()
+                except Exception:
+                    pass
+        # Chat: prefer incremental patch; full remount only when structure changes or forced
         try:
-            self.render_chat(force=force or not chat_only_if_needed)
+            self.render_chat(force=force)
         except Exception as e:
             try:
                 self.set_status(f"chat render error: {type(e).__name__}: {e}")
@@ -1086,14 +1247,21 @@ class GrokAltApp(App):
 
     def render_timeline(self) -> None:
         log = self.query_one("#log-timeline", RichLog)
-        log.clear()
+        try:
+            log.clear()
+        except Exception:
+            pass
         sess_dir = self._sess_dir()
         if not sess_dir:
-            log.write("[red]Session path not found[/red]")
+            self._log_write(log, "[red]Session path not found[/red]")
             return
-        items = core.build_timeline(sess_dir, hide_phases=self.hide_phases)
+        try:
+            items = core.build_timeline(sess_dir, hide_phases=self.hide_phases)
+        except Exception as e:
+            self._log_write(log, f"[red]timeline error: {type(e).__name__}[/red]")
+            return
         if not items:
-            log.write("[dim]No timeline events[/dim]")
+            self._log_write(log, "[dim]No timeline events[/dim]")
             return
         cat_style = {
             "turn": "green",
@@ -1106,27 +1274,35 @@ class GrokAltApp(App):
             "meta": "blue",
             "other": "white",
         }
-        for it in items:
+        # Cap rows so huge sessions cannot OOM / hang the left pane
+        max_items = 800
+        shown = items[-max_items:] if len(items) > max_items else items
+        for it in shown:
             style = cat_style.get(it.get("category", "other"), "white")
-            t = core.fmt_time(it.get("ts"))
+            ts = self._escape(core.fmt_time(it.get("ts")))
             title = self._escape(it.get("title") or "")
-            log.write(f"[dim]{t}[/dim] [{style}]●[/{style}] {title}")
+            self._log_write(log, f"[dim]{ts}[/dim] [{style}]●[/{style}] {title}")
             detail = it.get("detail")
             if detail:
-                # Multi-line tool summaries: show first 3 lines indented
                 lines = str(detail).splitlines() or [str(detail)]
                 for i, line in enumerate(lines[:3]):
                     d = self._escape(line[:200])
-                    log.write(f"         [dim]{d}[/dim]")
+                    self._log_write(log, f"         [dim]{d}[/dim]")
                 if len(lines) > 3:
-                    log.write(f"         [dim]… +{len(lines) - 3} more (see Chat tab for full tool trace)[/dim]")
-        log.write(
-            f"\n[dim]{len(items)} items · phases {'hidden' if self.hide_phases else 'shown'} · "
-            f"press p to toggle · Chat tab has full tool diffs/reads[/dim]"
+                    self._log_write(
+                        log,
+                        f"         [dim]… +{len(lines) - 3} more (see Chat tab for full tool trace)[/dim]",
+                    )
+        extra = f" (showing last {max_items})" if len(items) > max_items else ""
+        self._log_write(
+            log,
+            f"\n[dim]{len(items)} items{extra} · phases "
+            f"{'hidden' if self.hide_phases else 'shown'} · "
+            f"press p to toggle · Chat tab has full tool diffs/reads[/dim]",
         )
 
     def render_chat(self, *, force: bool = True) -> None:
-        """Rebuild chat stream: user/agent as Static blocks; tools as clickable Collapsibles."""
+        """Chat stream: incremental when structure stable; lazy full tool bodies on expand."""
         if self._rendering_chat:
             return
         sess_dir = self._sess_dir()
@@ -1135,43 +1311,93 @@ class GrokAltApp(App):
             chat_fp = core.session_fingerprint(sess_dir) or ""
             if self.hide_tools_in_chat:
                 chat_fp += "|hide_tools"
-            if self._tools_expand_all:
-                chat_fp += "|expand_all"
-            else:
-                chat_fp += "|" + ",".join(sorted(self._tools_expanded)[:40])
-        if not force and chat_fp and chat_fp == self._last_chat_fp:
+        # Unchanged session files and not forced → nothing to do (expand state is not in fp)
+        if not force and chat_fp and chat_fp == self._last_chat_fp and self._chat_tools:
             return
+
+        self._reset_tool_expand_if_session_changed()
+
+        if not sess_dir:
+            stream = self.query_one("#chat-stream", VerticalScroll)
+            self._rendering_chat = True
+            try:
+                stream.remove_children()
+                stream.mount(
+                    Static("[red]Session path not found[/red]", classes="chat-block", markup=True)
+                )
+                self._chat_tools = []
+                self._tool_id_to_key = {}
+                self._chat_msgs = []
+                self._last_chat_structure_sig = ""
+                self._render_prompt_nav([])
+            finally:
+                self._rendering_chat = False
+            return
+
+        try:
+            msgs = core.build_chat_view(
+                sess_dir,
+                max_output_file_chars=core.TOOL_FULL_CHARS,
+                full_detail=True,
+            )
+        except Exception as e:
+            self.set_status(f"chat build error: {type(e).__name__}: {e}")
+            return
+
+        struct_sig = self._chat_structure_sig(msgs)
+        # Same shape of conversation → patch tool titles/bodies in place (fast live path)
+        if (
+            not force
+            and struct_sig
+            and struct_sig == self._last_chat_structure_sig
+            and self._chat_tools
+        ):
+            if self._patch_chat_tools_in_place(msgs):
+                self._last_chat_fp = chat_fp
+                return
 
         stream = self.query_one("#chat-stream", VerticalScroll)
         self._rendering_chat = True
         try:
+            # Hard clear — remove_children alone can leave IDs in the node map briefly
             try:
+                for child in list(stream.children):
+                    try:
+                        child.remove()
+                    except Exception:
+                        pass
                 stream.remove_children()
             except Exception:
                 pass
+            self._chat_mount_gen += 1
+            gen = self._chat_mount_gen
             self._prompt_line_offsets = []
             self._prompt_texts = []
             self._chat_tools = []
             self._tool_id_to_key = {}
-            self._reset_tool_expand_if_session_changed()
+            self._chat_msgs = msgs
+            # prompt index -> widget id for scroll (generation-scoped)
+            self._prompt_widget_ids: dict[int, str] = {}
 
-            if not sess_dir:
+            if not msgs:
                 stream.mount(
-                    Static("[red]Session path not found[/red]", classes="chat-block", markup=True)
+                    Static(
+                        "[dim]No chat content[/dim]",
+                        id=f"chat-empty-{gen}",
+                        classes="chat-block",
+                        markup=True,
+                    )
                 )
                 self._render_prompt_nav([])
-                return
-
-            msgs = core.build_chat_view(sess_dir)
-            if not msgs:
-                stream.mount(Static("[dim]No chat content[/dim]", classes="chat-block", markup=True))
-                self._render_prompt_nav([])
+                self._last_chat_fp = chat_fp
+                self._last_chat_structure_sig = struct_sig
                 return
 
             user_total = self._count_user_msgs(msgs)
             count = 0
             user_n = 0
             tool_n = 0
+            current_prompt = -1  # 0-based; tools after a user msg belong to that turn
             for m in msgs:
                 role = m.get("role", "?")
                 if self.hide_tools_in_chat and role == "tool":
@@ -1179,17 +1405,30 @@ class GrokAltApp(App):
                 count += 1
                 if role == "user":
                     user_n += 1
+                    current_prompt = user_n - 1
                     text = m.get("text") or ""
                     self._prompt_texts.append(text)
-                    stream.mount(
-                        Static(
-                            pretty.render_user_message(text, num=user_n, total=user_total),
-                            id=f"prompt-block-{user_n - 1}",
-                            classes="chat-user chat-block",
-                            markup=False,
-                            shrink=True,
+                    pwid = f"pb{gen}-{user_n - 1}"
+                    self._prompt_widget_ids[user_n - 1] = pwid
+                    try:
+                        stream.mount(
+                            Static(
+                                pretty.render_user_message(text, num=user_n, total=user_total),
+                                id=pwid,
+                                classes="chat-user chat-block",
+                                markup=False,
+                                shrink=True,
+                            )
                         )
-                    )
+                    except Exception:
+                        stream.mount(
+                            Static(
+                                pretty.render_user_message(text, num=user_n, total=user_total),
+                                classes="chat-user chat-block",
+                                markup=False,
+                                shrink=True,
+                            )
+                        )
                 elif role in ("assistant", "agent"):
                     from rich.console import Group as RichGroup
 
@@ -1208,23 +1447,44 @@ class GrokAltApp(App):
                 elif role == "tool":
                     tool_n += 1
                     key = self._tool_key(m, tool_n - 1)
-                    wid = self._tool_widget_id(tool_n, key)
-                    expanded = self._is_tool_expanded(key)
+                    wid = f"t{gen}-{tool_n}-{self._tool_widget_id(tool_n, key)[5:]}"  # gen prefix
+                    if len(wid) > 80:
+                        wid = f"t{gen}-{tool_n}"
+                    # Open tools for the selected / last turn so picking a session isn't "blank until Expand all"
+                    turn_pi = current_prompt
+                    focus_pi = self._selected_prompt_index
+                    if focus_pi is None and self._prompt_texts:
+                        focus_pi = len(self._prompt_texts)  # not yet appended for this user; use after loop default
+                    # During build, prefer explicit selection; else we'll expand last turn after nav is set
+                    expanded = self._is_tool_expanded(key) or (
+                        focus_pi is not None and turn_pi == focus_pi
+                    )
                     self._tool_id_to_key[wid] = key
-                    self._chat_tools.append({"key": key, "msg": m, "widget_id": wid, "num": tool_n})
+                    self._chat_tools.append(
+                        {
+                            "key": key,
+                            "msg": m,
+                            "widget_id": wid,
+                            "num": tool_n,
+                            "prompt_index": turn_pi,
+                        }
+                    )
                     title = self._tool_collapsible_title(m, tool_num=tool_n)
-                    # Rich renderable: syntax highlight, colored paths/grep/diff (Grok-TUI style+)
-                    try:
-                        detail = pretty.render_tool_detail(m)
-                    except Exception:
-                        detail = self._tool_detail_markup(m)
+                    # Full body always mounted; CollapsibleTitle provides ▶ toggle (do not strip children later)
                     col = Collapsible(
-                        Static(detail, classes="tool-body", markup=False, shrink=True),
+                        Static(
+                            self._tool_detail_renderable(m),
+                            classes="tool-body",
+                            markup=False,
+                            shrink=True,
+                        ),
                         title=title,
                         collapsed=not expanded,
                         id=wid,
                     )
                     stream.mount(col)
+                    if expanded and key:
+                        self._tools_expanded.add(key)
                 elif role == "system":
                     stream.mount(
                         Static(
@@ -1242,28 +1502,33 @@ class GrokAltApp(App):
             stream.mount(
                 Static(
                     f"[dim]{count} blocks · {user_n} prompt(s) · {n_tools} tool(s) "
-                    f"({n_open} open) · click tool row to expand · toolbar = all[/dim]",
+                    f"({n_open} open) · select a prompt = expand that turn · q quits tmux session[/dim]",
                     classes="chat-footer",
                     markup=True,
                     shrink=True,
                 )
             )
             self._render_prompt_nav(self._prompt_texts)
-            # Default diffs scope to last prompt when user hasn't picked one yet
             if self._prompt_texts and self._selected_prompt_index is None:
                 self._selected_prompt_index = len(self._prompt_texts) - 1
             elif self._selected_prompt_index is not None and self._prompt_texts:
-                # Clamp if session shrank
                 if self._selected_prompt_index >= len(self._prompt_texts):
                     self._selected_prompt_index = len(self._prompt_texts) - 1
             self._last_chat_fp = chat_fp
+            self._last_chat_structure_sig = struct_sig
         finally:
             self._rendering_chat = False
+        # After first paint for a session, open the focused turn (selected or last)
+        reveal_idx = self._pending_prompt_jump
+        if reveal_idx is None and self._selected_prompt_index is not None:
+            reveal_idx = self._selected_prompt_index
         if self._pending_prompt_jump is not None:
             idx = self._pending_prompt_jump
             self._pending_prompt_jump = None
             self._set_selected_prompt_index(idx)
-            self.call_after_refresh(lambda: self._scroll_chat_to_prompt(idx))
+            self.call_after_refresh(lambda i=idx: self._reveal_turn(i))
+        elif reveal_idx is not None and self._prompt_texts:
+            self.call_after_refresh(lambda i=reveal_idx: self._reveal_turn(i, scroll=True))
 
     @staticmethod
     def _count_user_msgs(msgs: list[dict]) -> int:
@@ -1386,21 +1651,46 @@ class GrokAltApp(App):
         """Fill the Chat-tab prompt index (all user turns, clickable)."""
         if self._populating_prompts:
             return
+        # Avoid thrashing ListView on every live chat rebuild when prompts unchanged
+        # (was a common cause of ValueError: ListItem(id='pn…') is not in list).
+        nav_key = (len(prompts), tuple(prompts))
+        prefer_idx = self._selected_prompt_index
+        if prefer_idx is None and prompts:
+            prefer_idx = len(prompts) - 1
+        if (
+            nav_key == self._last_prompt_nav_key
+            and prefer_idx is not None
+            and prompts
+        ):
+            # Only re-highlight / scroll; do not clear children
+            try:
+                lv = self.query_one("#prompt-nav", ListView)
+                self._suppress_select_event = True
+                self._safe_list_index(lv, prefer_idx)
+            except Exception:
+                pass
+            finally:
+                try:
+                    self._suppress_select_event = False
+                except Exception:
+                    pass
+            try:
+                gen = self._prompt_nav_gen
+                self.call_after_refresh(
+                    lambda g=gen, i=prefer_idx: self._ensure_prompt_nav_visible(i, expect_gen=g)
+                )
+            except Exception:
+                pass
+            return
+
         self._populating_prompts = True
         try:
             lv = self.query_one("#prompt-nav", ListView)
-            try:
-                lv.clear()
-            except Exception:
-                pass
-            for child in list(lv.children):
-                try:
-                    child.remove()
-                except Exception:
-                    pass
+            self._reset_list_view(lv)
             self._prompt_nav_gen += 1
             gen = self._prompt_nav_gen
             total = len(prompts)
+            self._last_prompt_nav_key = nav_key
             if total == 0:
                 lv.append(
                     ListItem(
@@ -1417,32 +1707,44 @@ class GrokAltApp(App):
                     f"[dim]{i + 1}/{total}[/dim]\n{preview}"
                 )
                 lv.append(ListItem(Label(label), id=f"pn{gen}-{i}"))
-            # Default highlight last (most recent) prompt for quick access
+            # Prefer selected prompt; else last (most recent)
+            hi = prefer_idx if prefer_idx is not None else total - 1
+            if hi < 0:
+                hi = 0
+            if hi >= total:
+                hi = total - 1
             try:
                 self._suppress_select_event = True
-                lv.index = total - 1
-            except Exception:
-                pass
+                self._safe_list_index(lv, hi)
             finally:
                 self._suppress_select_event = False
             hdr = self.query_one("#prompt-nav-header", Static)
             hdr.update(
                 f"[b]Your prompts[/b]  [dim]· {total} turn(s) · "
-                f"↑/↓ scrolls full list · Enter jump · d = export → ~/grok-turn-exports[/dim]"
+                f"↑/↓ scrolls full list · Enter jump · d = export (after turn finishes)[/dim]"
             )
-            # Ensure highlight is in view (last items were clipped with height:auto)
+            # Defer scroll; ignore if another rebuild happened (gen mismatch)
             try:
-                self.call_after_refresh(lambda: self._ensure_prompt_nav_visible(total - 1))
+                self.call_after_refresh(
+                    lambda g=gen, i=hi: self._ensure_prompt_nav_visible(i, expect_gen=g)
+                )
             except Exception:
                 pass
-        except Exception:
-            pass
+        except Exception as e:
+            try:
+                self.set_status(f"prompt list error: {type(e).__name__}")
+            except Exception:
+                pass
         finally:
             self._populating_prompts = False
 
-    def _ensure_prompt_nav_visible(self, index: int) -> None:
+    def _ensure_prompt_nav_visible(self, index: int, *, expect_gen: int | None = None) -> None:
         """Scroll prompt ListView so index is on-screen (fixes last-rows clipping)."""
         if index < 0:
+            return
+        if expect_gen is not None and expect_gen != self._prompt_nav_gen:
+            return  # list was rebuilt; old callback is stale
+        if self._populating_prompts:
             return
         try:
             lv = self.query_one("#prompt-nav", ListView)
@@ -1450,17 +1752,23 @@ class GrokAltApp(App):
             if index >= len(children):
                 return
             item = children[index]
+            if item not in lv.children:
+                return
             # Prefer ListView API when available
             scroll_to = getattr(lv, "scroll_to_widget", None)
             if callable(scroll_to):
-                scroll_to(item, animate=False, top=False)
+                try:
+                    scroll_to(item, animate=False, top=False)
+                except ValueError:
+                    pass
             else:
-                # Fallback: set index again after layout
                 self._suppress_select_event = True
                 try:
-                    lv.index = index
+                    self._safe_list_index(lv, index)
                 finally:
                     self._suppress_select_event = False
+        except ValueError:
+            pass
         except Exception:
             pass
 
@@ -1468,16 +1776,70 @@ class GrokAltApp(App):
         """Scroll chat stream so the chosen user prompt is in view."""
         if index < 0 or index >= len(self._prompt_texts):
             return
-        wid = f"prompt-block-{index}"
+        wid = getattr(self, "_prompt_widget_ids", {}).get(index) or f"pb{self._chat_mount_gen}-{index}"
         try:
             stream = self.query_one("#chat-stream", VerticalScroll)
             w = self.query_one(f"#{wid}")
             stream.scroll_to_widget(w, animate=False, top=True)
         except Exception:
             pass
-        total = len(self._prompt_texts)
-        preview = self._prompt_preview(self._prompt_texts[index], 48)
-        self.set_status(f"Jumped to prompt #{index + 1}/{total}: {preview}")
+
+    def _expand_tools_for_prompt(self, prompt_index: int) -> int:
+        """Open all tool collapsibles that belong to this user turn. Returns how many opened."""
+        if prompt_index < 0:
+            return 0
+        opened = 0
+        self._rendering_chat = True
+        try:
+            for t in self._chat_tools:
+                if t.get("prompt_index") != prompt_index:
+                    continue
+                key = t.get("key")
+                wid = t.get("widget_id")
+                if key:
+                    self._tools_expanded.add(key)
+                if not wid:
+                    continue
+                try:
+                    col = self.query_one(f"#{wid}", Collapsible)
+                    if col.collapsed:
+                        col.collapsed = False
+                    opened += 1
+                except Exception:
+                    continue
+        finally:
+            self._rendering_chat = False
+        return opened
+
+    def _reveal_turn(self, index: int, *, scroll: bool = True) -> None:
+        """Select a user turn: expand its tools and scroll the chat stream to that prompt.
+
+        Fixes “switched session / picked a turn but only Expand all shows anything”.
+        """
+        if index is None or index < 0:
+            return
+        if self._prompt_texts and index >= len(self._prompt_texts):
+            index = len(self._prompt_texts) - 1
+        self._selected_prompt_index = index
+        n_open = self._expand_tools_for_prompt(index)
+        if scroll:
+            self._scroll_chat_to_prompt(index)
+        total = len(self._prompt_texts) or 1
+        preview = ""
+        if 0 <= index < len(self._prompt_texts):
+            preview = self._prompt_preview(self._prompt_texts[index], 40)
+        try:
+            self.set_status(
+                f"Turn #{index + 1}/{total} · {n_open} tool(s) expanded · "
+                f"5 = diffs · d = export · q = quit"
+                + (f" · {preview}" if preview else "")
+            )
+        except Exception:
+            pass
+        try:
+            self.query_one("#chat-stream", VerticalScroll).focus()
+        except Exception:
+            pass
 
     def _set_selected_prompt_index(self, idx: int | None) -> None:
         """Pin which user prompt/turn the Diffs tab (and status) refer to."""
@@ -1534,32 +1896,23 @@ class GrokAltApp(App):
             return
         # Scope Diffs tab to this user prompt/turn
         self._set_selected_prompt_index(idx)
-        # Keep highlight row fully in the prompt list viewport
-        self.call_after_refresh(lambda: self._ensure_prompt_nav_visible(idx))
-        # Switch focus to chat body and scroll to the turn
+        # Keep highlight row fully in the prompt list viewport (gen-guarded)
+        gen = self._prompt_nav_gen
+        self.call_after_refresh(
+            lambda g=gen, i=idx: self._ensure_prompt_nav_visible(i, expect_gen=g)
+        )
+        # Switch focus to chat body, scroll, and expand tools for this turn
         try:
             tabs = self.query_one(TabbedContent)
             tabs.active = "chat"
         except Exception:
             pass
         if not self._prompt_texts:
-            # Chat not rendered yet — queue jump after next render
+            # Chat not rendered yet — queue reveal after next render
             self._pending_prompt_jump = idx
-            self.render_chat()
+            self.render_chat(force=True)
             return
-        self._scroll_chat_to_prompt(idx)
-        preview = self._prompt_preview(self._prompt_texts[idx], 40) if idx < len(self._prompt_texts) else ""
-        try:
-            self.set_status(
-                f"Prompt #{idx + 1}/{len(self._prompt_texts)} selected · "
-                f"5 = diffs · d = export turn · {preview}"
-            )
-        except Exception:
-            pass
-        try:
-            self.query_one("#chat-stream", VerticalScroll).focus()
-        except Exception:
-            pass
+        self._reveal_turn(idx, scroll=True)
 
     def render_diffs(self) -> None:
         """Populate Diffs tab for the *selected user prompt/turn* only (not whole session)."""
@@ -1643,15 +1996,7 @@ class GrokAltApp(App):
         self._populating_diff_list = True
         try:
             lv = self.query_one("#diff-file-list", ListView)
-            try:
-                lv.clear()
-            except Exception:
-                pass
-            for child in list(lv.children):
-                try:
-                    child.remove()
-                except Exception:
-                    pass
+            self._reset_list_view(lv)
             self._diff_by_id.clear()
             self._diff_list_gen += 1
             gen = self._diff_list_gen
@@ -1676,11 +2021,14 @@ class GrokAltApp(App):
                     sel_idx = i
             try:
                 self._suppress_select_event = True
-                lv.index = sel_idx
-            except Exception:
-                pass
+                self._safe_list_index(lv, sel_idx)
             finally:
                 self._suppress_select_event = False
+        except Exception as e:
+            try:
+                self.set_status(f"diff list error: {type(e).__name__}")
+            except Exception:
+                pass
         finally:
             self._populating_diff_list = False
 
@@ -1777,6 +2125,7 @@ class GrokAltApp(App):
         log.write(f"  [cyan]created[/cyan] {s.get('created_at') or '—'}")
         log.write(f"  [cyan]updated[/cyan] {s.get('updated_at') or s.get('last_active_at') or '—'}")
         log.write(f"  [cyan]path[/cyan]   {self._escape(ov.get('path') or '')}")
+
         log.write("\n[bold]Event types[/bold] (events.jsonl)")
         for k, v in list((ov.get("event_types") or {}).items())[:20]:
             log.write(f"  {k:28} {v}")
@@ -1848,7 +2197,10 @@ class GrokAltApp(App):
 
 
     def action_export_turn(self) -> None:
-        """Save selected turn as markdown: ## Prompt / ## Trace / ## Response."""
+        """Save selected turn as markdown: ## Prompt / ## Trace / ## Response.
+
+        Blocks while the turn is still in progress (accuracy over partial exports).
+        """
         if not self.selected:
             self.set_status("Select a session first, then pick a prompt and press d")
             self.notify("No session selected", severity="warning")
@@ -1873,24 +2225,42 @@ class GrokAltApp(App):
             self.set_status("No prompt/turn to export — open Chat (2) and select a prompt")
             self.notify("Pick a prompt in Chat first", severity="warning")
             return
+        idx = int(idx)
+        turn_st = core.prompt_turn_status(sess_dir, idx)
+        if not turn_st.get("complete"):
+            msg = (
+                f"Turn #{idx + 1} is still in progress — export blocked until the agent "
+                f"finishes this turn (then wait ~{core.TURN_SETTLE_SECONDS:.0f}s and press d again)."
+            )
+            self.set_status(msg)
+            self.notify(
+                "Turn still running — wait for it to finish, then export",
+                severity="warning",
+            )
+            return
         try:
             path = core.export_turn_to_file(
                 sess_dir,
-                int(idx),
+                idx,
                 session_id=self.selected.get("id"),
+                require_complete=True,
             )
+        except core.TurnIncompleteError as e:
+            self.set_status(str(e))
+            self.notify("Turn still running — export blocked", severity="warning")
+            return
         except Exception as e:
             self.notify(f"Export failed: {e}", severity="error")
             self.set_status(f"export error: {type(e).__name__}: {e}")
             return
-        self._selected_prompt_index = int(idx)
+        self._selected_prompt_index = idx
         files_dir = path.parent / f"{path.stem}-files"
         extra = ""
         if files_dir.is_dir():
             n = sum(1 for _ in files_dir.iterdir() if _.is_file())
             if n:
                 extra = f" + {n} file(s) in {files_dir.name}/"
-        self.set_status(f"Exported turn #{int(idx) + 1} → {path}{extra}")
+        self.set_status(f"Exported turn #{idx + 1} → {path}{extra}")
         self.notify(f"Saved {path.name}{extra}")
 
 

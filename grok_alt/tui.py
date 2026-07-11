@@ -37,6 +37,11 @@ from . import pretty
 # Live-follow poll interval (seconds). Slightly gentler default — full chat remounts are expensive.
 LIVE_POLL_INTERVAL = float(os.environ.get("GROK_ALT_POLL_INTERVAL", "1.5"))
 
+# Sidebar tree: cap children rendered per expanded parent (large fan-out safety).
+SESSION_CHILD_VISIBLE_CAP = int(os.environ.get("GROK_ALT_SESSION_CHILD_CAP", "40"))
+# Parent tooltip lists at most this many child descriptions.
+SESSION_TOOLTIP_CHILD_CAP = 12
+
 
 class HelpScreen(ModalScreen[None]):
     BINDINGS = [Binding("escape", "dismiss", "Close"), Binding("q", "dismiss", "Close")]
@@ -48,10 +53,19 @@ class HelpScreen(ModalScreen[None]):
                 """
 [b]Navigation[/b]
   ↑/↓ or j/k     Move session list / scroll
-  Tab / 1-5      Timeline · Chat · Overview · Logs · Diffs
-  Enter          Open selected session trace
-  r              Refresh session list & current view
+  1-5            Timeline · Chat · Overview · Logs · Diffs
+  Enter          Open selected session (parent or nested child)
+  o / Tab        Toggle expand/collapse children under parent (list focused)
+  r              Refresh session list & current view (keeps expand state)
   /              Focus session filter
+
+[b]Session tree[/b]
+  Top-level rows are roots only (child/subagent sessions nest under parent).
+  Parent meta shows “· N kids” when children exist; collapsed by default.
+  Filter matching a child auto-expands the full path (root → match).
+  Large fan-out: first N kids; select “show all N children” to uncap that parent.
+  Tab on the list toggles expand (not pane focus) — click main panes or use 1–5.
+  GROK_ALT_SHOW_ALL_SESSIONS=1 → flat list of all sessions (debug).
 
 [b]Chat · user prompts[/b]
   In Chat tab, top list = all your prompts (newest last).
@@ -67,6 +81,11 @@ class HelpScreen(ModalScreen[None]):
   Toolbar        [Expand all tools] [Collapse all] buttons above chat
   e / E          Keyboard: expand focused / all (optional; click is primary)
   t              Hide tool rows entirely
+
+[b]Chat · subagents (parent view)[/b]
+  Spawn/finish show as purple collapsible rows in the parent chat stream.
+  Expand a row to lazy-load that child's chat (not loaded until expand).
+  Overview tab also lists Children (id, type, status) from the session graph.
 
 [b]Diffs tab (5)[/b]
   All code edits in this session, grouped by file.
@@ -336,6 +355,10 @@ class GrokAltApp(App):
         border-left: solid #d29922;
         padding: 0;
     }
+    #chat-stream Collapsible.subagent-collapsible {
+        border-left: solid #a371f7;
+        background: #16101f;
+    }
     #chat-stream CollapsibleTitle {
         width: 100%;
         max-width: 100%;
@@ -349,6 +372,13 @@ class GrokAltApp(App):
         max-width: 100%;
         padding: 0 1 1 2;
         background: #0d1117;
+    }
+    #chat-stream .subagent-body {
+        width: 100%;
+        max-width: 100%;
+        padding: 0 1 1 2;
+        background: #120b1a;
+        color: #d2a8ff;
     }
     #chat-stream .chat-footer { width: 100%; color: #8b949e; margin-top: 1; }
 
@@ -429,6 +459,9 @@ class GrokAltApp(App):
         Binding("shift+left_square_bracket", "tool_focus_prev", "Tool↑", show=False, priority=True),
         Binding("shift+right_square_bracket", "tool_focus_next", "Tool↓", show=False, priority=True),
         Binding("slash", "focus_filter", "Filter", priority=True),
+        # Session tree: expand/collapse nested children (Enter always selects)
+        Binding("o", "toggle_session_expand", "Kids", priority=True),
+        Binding("tab", "tab_or_session_expand", "Expand", show=False, priority=True),
         Binding("1", "show_tab('timeline')", "TL", show=False, priority=True),
         Binding("2", "show_tab('chat')", "Chat", show=False, priority=True),
         Binding("3", "show_tab('overview')", "OV", show=False, priority=True),
@@ -438,7 +471,7 @@ class GrokAltApp(App):
 
     def __init__(self) -> None:
         super().__init__()
-        self.sessions: list[dict] = []
+        self.sessions: list[dict] = []  # UI roots (enriched with child_count)
         self._by_id: dict[str, dict] = {}
         self.selected: dict | None = None
         self.hide_phases = True
@@ -454,6 +487,11 @@ class GrokAltApp(App):
         self._last_chat_fp = ""  # session data fingerprint (not expand state)
         self._last_chat_structure_sig = ""  # roles/tool ids — skip full remount when stable
         self._chat_msgs: list[dict] = []  # last built message list (for in-place tool updates)
+        # U5: subagent collapsibles (from role=subagent chat markers; lazy child body)
+        self._subagent_widget_meta: dict[str, dict] = {}  # widget id -> marker/msg
+        self._subagent_loaded: set[str] = set()  # child_session_id already loaded into body
+        self._subagent_expanded: set[str] = set()  # widget ids user expanded
+        self._subagent_expanded_children: set[str] = set()  # child_session_id user expanded
         self._diff_files: list[dict] = []  # session file changes for Diffs tab
         self._diff_by_id: dict[str, dict] = {}
         self._diff_selected_path: str | None = None
@@ -462,6 +500,13 @@ class GrokAltApp(App):
         # Which user prompt/turn drives the Diffs tab (0-based; None = not chosen yet)
         self._selected_prompt_index: int | None = None
         self._filter = ""
+        # Session graph nesting (U4): roots in sidebar; children under expanded parents
+        self._session_graph: core.SessionGraph | None = None
+        self._expanded_session_ids: set[str] = set()  # parents expanded in sidebar
+        # Auto-expanded by filter only; dropped when filter clears (user o/Tab kept)
+        self._filter_expanded_session_ids: set[str] = set()
+        # Parents with interactive fan-out unlock (show all children for that parent)
+        self._show_all_children_ids: set[str] = set()
         # Live follow: auto-pick newest session for cwd + re-render on file changes
         self.live_follow = True
         self._poll_timer: Timer | None = None
@@ -824,6 +869,13 @@ class GrokAltApp(App):
                 parts.append(f"a:{len(t)}:{hash(t) & 0xFFFF:x}")
             elif role == "system":
                 parts.append(f"s:{(m.get('text') or '')[:40]}")
+            elif role == "subagent":
+                parts.append(
+                    f"sa:{m.get('kind') or ''}:"
+                    f"{(m.get('child_session_id') or '')[:8]}:"
+                    f"{(m.get('status') or '')[:12]}:"
+                    f"{len(m.get('embedded') or [])}"
+                )
             else:
                 parts.append(role)
         return "|".join(parts)
@@ -854,12 +906,23 @@ class GrokAltApp(App):
 
     @on(Collapsible.Expanded)
     def on_tool_collapsible_expanded(self, event: Collapsible.Expanded) -> None:
-        """Keep expand-state in sync when user clicks a tool row open."""
+        """Keep expand-state in sync when user clicks a tool/subagent row open."""
         if self._rendering_chat:
             return
         w = event.collapsible
         wid = str(w.id or "")
-        if not wid.startswith("tool-"):
+        # Subagent collapsible: lazy-load child chat on first expand
+        if wid.startswith("sa") and wid in self._subagent_widget_meta:
+            self._subagent_expanded.add(wid)
+            self._lazy_load_subagent_body(wid, w)
+            try:
+                mk = self._subagent_widget_meta.get(wid) or {}
+                desc = (mk.get("description") or mk.get("child_session_id") or "")[:48]
+                self.set_status(f"Subagent expanded · {desc}")
+            except Exception:
+                pass
+            return
+        if not wid.startswith("tool-") and not wid.startswith("t"):
             return
         key = self._tool_id_to_key.get(wid)
         if not key:
@@ -880,12 +943,23 @@ class GrokAltApp(App):
 
     @on(Collapsible.Collapsed)
     def on_tool_collapsible_collapsed(self, event: Collapsible.Collapsed) -> None:
-        """Keep expand-state in sync when user clicks a tool row closed."""
+        """Keep expand-state in sync when user clicks a tool/subagent row closed."""
         if self._rendering_chat:
             return
         w = event.collapsible
         wid = str(w.id or "")
-        if not wid.startswith("tool-"):
+        if wid.startswith("sa") and wid in self._subagent_widget_meta:
+            self._subagent_expanded.discard(wid)
+            mk = self._subagent_widget_meta.get(wid) or {}
+            cid = mk.get("child_session_id") or mk.get("subagent_id")
+            if isinstance(cid, str):
+                self._subagent_expanded_children.discard(cid)
+            try:
+                self.set_status("Subagent collapsed")
+            except Exception:
+                pass
+            return
+        if not wid.startswith("tool-") and not wid.startswith("t"):
             return
         key = self._tool_id_to_key.get(wid)
         if not key:
@@ -1042,6 +1116,10 @@ class GrokAltApp(App):
             self._last_chat_fp = ""
             self._last_chat_structure_sig = ""
             self._chat_msgs = []
+            self._subagent_widget_meta = {}
+            self._subagent_loaded.clear()
+            self._subagent_expanded.clear()
+            self._subagent_expanded_children.clear()
             self._selected_prompt_index = None  # new session → re-resolve prompt for diffs
             self._diff_selected_path = None
             self._last_prompt_nav_key = None  # force prompt ListView rebuild
@@ -1060,33 +1138,222 @@ class GrokAltApp(App):
         self.refresh_sessions(auto_select=True, force_render=True)
         self.set_status("Refreshed")
 
+    def action_toggle_session_expand(self) -> None:
+        """Toggle expand/collapse for the highlighted sidebar session (if it has kids)."""
+        try:
+            lv = self.query_one("#session-list", ListView)
+        except Exception:
+            return
+        idx = lv.index
+        if idx is None or idx < 0:
+            return
+        children = list(lv.children)
+        if idx >= len(children):
+            return
+        wid = getattr(children[idx], "id", None)
+        data = self._by_id.get(wid) if wid else None
+        if not isinstance(data, dict):
+            return
+        sid = data.get("id")
+        if not sid:
+            return
+        # Only parents with children can expand
+        n_kids = self._child_count_for(sid, data)
+        if n_kids <= 0:
+            self.set_status("No nested children on this session")
+            return
+        if sid in self._expanded_session_ids:
+            self._expanded_session_ids.discard(sid)
+            self._filter_expanded_session_ids.discard(sid)
+            # Collapsing does not clear fan-out unlock; re-expand still shows all if set
+            state = "collapsed"
+        else:
+            self._expanded_session_ids.add(sid)
+            # User expand owns this id (not cleared when filter empties)
+            self._filter_expanded_session_ids.discard(sid)
+            state = "expanded"
+        self.populate_session_list()
+        self.set_status(
+            f"Session {sid[:8]}… {state} · {n_kids} kids · o/Tab toggle · "
+            f"click main or 1–5 to leave list"
+        )
+
+    def action_tab_or_session_expand(self) -> None:
+        """Tab on session list toggles child expand; otherwise move focus (default Tab)."""
+        try:
+            lv = self.query_one("#session-list", ListView)
+            if lv.has_focus:
+                self.action_toggle_session_expand()
+                return
+        except Exception:
+            pass
+        try:
+            self.screen.focus_next()
+        except Exception:
+            pass
+
     @on(Input.Changed, "#session-filter")
     def on_filter_changed(self, event: Input.Changed) -> None:
+        prev_q = self._filter
         self._filter = event.value.strip().lower()
+        # Drop filter-driven expands when filter becomes empty; keep user o/Tab expands
+        if prev_q and not self._filter and self._filter_expanded_session_ids:
+            self._expanded_session_ids -= self._filter_expanded_session_ids
+            self._filter_expanded_session_ids.clear()
         self.populate_session_list()
 
+    @staticmethod
+    def _show_all_sessions() -> bool:
+        val = os.environ.get("GROK_ALT_SHOW_ALL_SESSIONS")
+        if val is None:
+            return False
+        return val.strip().lower() in ("1", "true", "yes", "on")
+
+    def _load_sessions_and_graph(
+        self, *, light: bool = False
+    ) -> tuple[list[dict], core.SessionGraph]:
+        """Load disk sessions, build graph, return (enriched roots, graph).
+
+        Uses spawn-edge cache via build_session_graph — light poll stays cheap.
+        """
+        raw = core.list_sessions_light() if light else core.list_sessions()
+        roots, graph = core.list_sessions_rooted(raw, show_all=self._show_all_sessions())
+        enriched: list[dict] = []
+        for s in roots:
+            entry = dict(s)
+            sid = s.get("id")
+            if isinstance(sid, str) and sid:
+                entry["child_count"] = int(graph.child_count.get(sid, 0) or 0)
+                entry["descendant_count"] = int(
+                    graph.descendant_count.get(sid, 0) or 0
+                )
+            else:
+                entry["child_count"] = 0
+                entry["descendant_count"] = 0
+            enriched.append(entry)
+        return enriched, graph
+
+    def _child_count_for(self, sid: str, data: dict | None = None) -> int:
+        if data and data.get("child_count") is not None:
+            try:
+                return int(data["child_count"])
+            except (TypeError, ValueError):
+                pass
+        graph = self._session_graph
+        if graph is not None:
+            return int(graph.child_count.get(sid, 0) or 0)
+        return 0
+
+    def _session_dict_from_ref(self, ref: core.SessionChildRef) -> dict:
+        """Map a graph child ref to a session dict usable by select / resolve_session."""
+        graph = self._session_graph
+        base: dict
+        if graph is not None and ref.session_id in graph.sessions_by_id:
+            base = dict(graph.sessions_by_id[ref.session_id])
+        else:
+            base = {
+                "id": ref.session_id,
+                "cwd_key": ref.cwd_key,
+                "path": ref.path,
+                "title": ref.title or ref.description or ref.session_id[:8],
+                "session_kind": ref.session_kind,
+                "is_child_kind": True,
+                "updated_at": ref.updated_at,
+            }
+        # Display / tooltip enrichment from edge
+        if ref.description and not (base.get("title") or "").strip():
+            base["title"] = ref.description
+        if ref.description:
+            base.setdefault("description", ref.description)
+        if ref.subagent_type:
+            base["subagent_type"] = ref.subagent_type
+        if ref.status:
+            base["child_status"] = ref.status
+        base["_is_nested_child"] = True
+        base["_parent_id"] = ref.immediate_parent_id
+        base["_edge_source"] = ref.edge_source
+        # Immediate child count for expand under nested parents
+        if graph is not None:
+            base["child_count"] = int(graph.child_count.get(ref.session_id, 0) or 0)
+            base["descendant_count"] = int(
+                graph.descendant_count.get(ref.session_id, 0) or 0
+            )
+        else:
+            base.setdefault("child_count", 0)
+            base.setdefault("descendant_count", 0)
+        return base
+
+    @staticmethod
+    def _session_filter_blob(s: dict) -> str:
+        return " ".join(
+            str(x or "")
+            for x in (
+                s.get("title"),
+                s.get("cwd"),
+                s.get("id"),
+                s.get("model"),
+                s.get("summary"),
+                s.get("description"),
+                s.get("subagent_type"),
+                s.get("session_kind"),
+            )
+        ).lower()
+
+    @staticmethod
+    def _child_ref_filter_blob(ref: core.SessionChildRef) -> str:
+        return " ".join(
+            str(x or "")
+            for x in (
+                ref.title,
+                ref.description,
+                ref.session_id,
+                ref.subagent_type,
+                ref.session_kind,
+                ref.status,
+            )
+        ).lower()
+
+    def _lookup_session(self, sid: str | None) -> dict | None:
+        """Find session by id in graph index or current roots list."""
+        if not sid:
+            return None
+        graph = self._session_graph
+        if graph is not None and sid in graph.sessions_by_id:
+            return graph.sessions_by_id[sid]
+        for s in self.sessions:
+            if s.get("id") == sid:
+                return s
+        return None
+
     def refresh_sessions(self, *, auto_select: bool = False, force_render: bool = False) -> None:
-        self.sessions = core.list_sessions()
+        roots, graph = self._load_sessions_and_graph(light=False)
+        self.sessions = roots
+        self._session_graph = graph
         self._last_index_fp = core.sessions_index_fingerprint(self.sessions)
         self.populate_session_list()
         if auto_select and self.live_follow and not self._user_pinned_session:
             self._auto_select_best_session(force_render=force_render)
         elif force_render and self.selected:
-            # Refresh selected entry metadata from latest list
+            # Refresh selected entry metadata from latest list / graph
             sid = self.selected.get("id")
-            for s in self.sessions:
-                if s.get("id") == sid:
-                    self.selected = s
-                    break
+            found = self._lookup_session(sid)
+            if found is not None:
+                # Preserve nest markers if user had a child selected
+                if self.selected.get("_is_nested_child"):
+                    found = dict(found)
+                    found["_is_nested_child"] = True
+                    found["_parent_id"] = self.selected.get("_parent_id")
+                self.selected = found
             self.load_selected_views(force=True)
 
     def populate_session_list(self) -> None:
-        """Rebuild sidebar session list.
+        """Rebuild sidebar session list as an inline tree of roots + expanded kids.
 
         Live-follow calls this often. Textual's ListView.clear() can leave stale
         children in the node map briefly; re-using session-derived widget IDs then
         raises DuplicateIds and kills the whole app (tmux left pane vanishes).
-        Use generation-scoped index IDs so refreshes never collide.
+        Use generation-scoped index IDs (si{gen}-{idx}) so refreshes never collide.
+        Never use raw session UUID as widget id.
         """
         if self._populating_list:
             return
@@ -1101,32 +1368,261 @@ class GrokAltApp(App):
             q = self._filter
             shown = 0
             highlight_index: int | None = None
-            for s in self.sessions:
-                blob = " ".join(
-                    str(x or "")
-                    for x in (s.get("title"), s.get("cwd"), s.get("id"), s.get("model"), s.get("summary"))
-                ).lower()
-                if q and q not in blob:
-                    continue
-                sid = s["id"]
-                title = (s.get("title") or "(untitled)")[:48]
-                meta = f"{core.fmt_date(s.get('updated_at'))} · {(s.get('model') or '')[:16]}"
-                if s.get("events_count"):
-                    meta += f" · {s['events_count']}ev"
-                # Generation + index: unique even if a prior clear left orphans behind.
+            graph = self._session_graph
+            show_all = self._show_all_sessions()
+
+            # If filter is empty, drop only filter-driven expands (user o/Tab kept)
+            if not q and self._filter_expanded_session_ids:
+                self._expanded_session_ids -= self._filter_expanded_session_ids
+                self._filter_expanded_session_ids.clear()
+
+            # Best-effort: drop expand / fan-out state for ids no longer known
+            if graph is not None:
+                known = set(graph.sessions_by_id.keys()) | set(
+                    graph.children_by_parent.keys()
+                )
+                if self._expanded_session_ids:
+                    self._expanded_session_ids = {
+                        x for x in self._expanded_session_ids if x in known
+                    }
+                if self._filter_expanded_session_ids:
+                    self._filter_expanded_session_ids = {
+                        x for x in self._filter_expanded_session_ids if x in known
+                    }
+                if self._show_all_children_ids:
+                    self._show_all_children_ids = {
+                        x for x in self._show_all_children_ids if x in known
+                    }
+
+            def append_row(
+                s: dict,
+                *,
+                title: str,
+                meta: str,
+                tip: str,
+            ) -> None:
+                nonlocal shown, highlight_index
                 item_id = f"si{gen}-{shown}"
                 item = ListItem(
-                    Label(f"[b]{self._escape(title)}[/b]\n[dim]{self._escape(meta)}[/dim]"),
+                    Label(
+                        f"[b]{self._escape(title)}[/b]\n"
+                        f"[dim]{self._escape(meta)}[/dim]"
+                    ),
                     id=item_id,
                 )
-                tip = self._session_tooltip(s)
                 if tip:
                     item.tooltip = tip
                 lv.append(item)
                 self._by_id[item_id] = s
+                sid = s.get("id")
                 if prev_sid and sid == prev_sid:
                     highlight_index = shown
                 shown += 1
+
+            def root_meta_line(s: dict) -> str:
+                meta = (
+                    f"{core.fmt_date(s.get('updated_at'))} · "
+                    f"{(s.get('model') or '')[:16]}"
+                ).rstrip(" ·")
+                cc = int(s.get("child_count") or 0)
+                if cc > 0:
+                    meta = f"{meta} · {cc} kids" if meta else f"{cc} kids"
+                elif s.get("events_count"):
+                    meta += f" · {s['events_count']}ev"
+                return meta
+
+            def child_meta_line(s: dict) -> str:
+                kind = s.get("session_kind") or "child"
+                st = s.get("child_status") or ""
+                bits = [kind]
+                if s.get("subagent_type"):
+                    bits.append(str(s["subagent_type"])[:20])
+                if st:
+                    bits.append(str(st))
+                meta = " · ".join(bits)
+                ts = core.fmt_date(s.get("updated_at"))
+                if ts:
+                    meta = f"{ts} · {meta}"
+                cc = int(s.get("child_count") or 0)
+                if cc > 0:
+                    meta = f"{meta} · {cc} kids"
+                return meta
+
+            def children_of(parent_id: str) -> list[core.SessionChildRef]:
+                if graph is None or show_all:
+                    return []
+                return list(graph.children_by_parent.get(parent_id) or [])
+
+            def child_matches(ref: core.SessionChildRef) -> bool:
+                if not q:
+                    return True
+                if q in self._child_ref_filter_blob(ref):
+                    return True
+                # Also match full session record if present
+                if graph is not None and ref.session_id in graph.sessions_by_id:
+                    if q in self._session_filter_blob(
+                        graph.sessions_by_id[ref.session_id]
+                    ):
+                        return True
+                return False
+
+            def any_descendant_matches(parent_id: str, depth: int = 0) -> bool:
+                if not q or graph is None or depth > 8:
+                    return False
+                for ref in children_of(parent_id):
+                    if child_matches(ref):
+                        return True
+                    if any_descendant_matches(ref.session_id, depth + 1):
+                        return True
+                return False
+
+            def _filter_expand_id(sid: str) -> None:
+                """Expand sid for filter reachability; track sticky-vs-user ownership."""
+                if not sid:
+                    return
+                if sid not in self._expanded_session_ids:
+                    self._filter_expanded_session_ids.add(sid)
+                self._expanded_session_ids.add(sid)
+
+            def expand_ancestors_for_matches(parent_id: str, depth: int = 0) -> None:
+                """Expand every intermediate ancestor on the path to a filter match.
+
+                Root is expanded by the caller. Deep match C2 under C1 under M expands
+                C1 so C2 is visible without a manual intermediate expand.
+                """
+                if not q or graph is None or depth > 8:
+                    return
+                for ref in children_of(parent_id):
+                    # Intermediate has a matching descendant → open it and walk deeper
+                    if any_descendant_matches(ref.session_id):
+                        _filter_expand_id(ref.session_id)
+                        expand_ancestors_for_matches(ref.session_id, depth + 1)
+
+            def emit_children(
+                parent_id: str,
+                depth: int,
+                *,
+                filter_only_matches: bool,
+            ) -> None:
+                """Render expanded children under parent with tree prefixes."""
+                nonlocal shown
+                refs = children_of(parent_id)
+                if not refs:
+                    return
+                # Optionally filter kids when only a descendant matched the filter
+                if filter_only_matches and q:
+                    visible_refs = [
+                        r
+                        for r in refs
+                        if child_matches(r) or any_descendant_matches(r.session_id)
+                    ]
+                else:
+                    visible_refs = list(refs)
+
+                cap = max(1, SESSION_CHILD_VISIBLE_CAP)
+                uncapped = parent_id in self._show_all_children_ids
+                if uncapped or len(visible_refs) <= cap:
+                    capped = visible_refs
+                    overflow = 0
+                else:
+                    capped = visible_refs[:cap]
+                    overflow = len(visible_refs) - cap
+                for i, ref in enumerate(capped):
+                    is_last = (i == len(capped) - 1) and overflow <= 0
+                    # Inline tree: "├ "/"└ " at depth 1; deeper uses "  ├ " / "  └ "
+                    prefix = ("  " * max(0, depth - 1)) + (
+                        "└ " if is_last else "├ "
+                    )
+                    child_s = self._session_dict_from_ref(ref)
+                    title_raw = (
+                        child_s.get("title")
+                        or ref.description
+                        or ref.session_id[:8]
+                        or "(child)"
+                    )
+                    title_raw = str(title_raw)[:44]
+                    n_sub = int(child_s.get("child_count") or 0)
+                    expanded = ref.session_id in self._expanded_session_ids
+                    if n_sub > 0:
+                        marker = "▾ " if expanded else "▸ "
+                    else:
+                        marker = ""
+                    title = f"{prefix}{marker}{title_raw}"
+                    meta = child_meta_line(child_s)
+                    tip = self._session_tooltip(child_s)
+                    append_row(child_s, title=title, meta=meta, tip=tip)
+                    # Nested expand (resume chains)
+                    if n_sub > 0 and expanded:
+                        only = bool(
+                            q
+                            and filter_only_matches
+                            and not child_matches(ref)
+                        )
+                        emit_children(
+                            ref.session_id,
+                            depth + 1,
+                            filter_only_matches=only,
+                        )
+                if overflow > 0:
+                    # Selectable fan-out unlock (steal B): uncap this parent for session
+                    n_total = len(visible_refs)
+                    more_id = f"si{gen}-{shown}"
+                    indent = "  " * depth
+                    note = ListItem(
+                        Label(
+                            f"[b]{indent}… show all {n_total} children[/b] "
+                            f"[dim](+{overflow} hidden · cap {cap})[/dim]"
+                        ),
+                        id=more_id,
+                    )
+                    note.tooltip = (
+                        f"Only first {cap} children shown (fan-out protection). "
+                        "Select this row to list all children under this parent."
+                    )
+                    lv.append(note)
+                    self._by_id[more_id] = {
+                        "_action": "show_all_children",
+                        "parent_id": parent_id,
+                        "id": "",  # not a real session
+                    }
+                    shown += 1
+
+            for s in self.sessions:
+                sid = s.get("id") or ""
+                root_match = (not q) or (q in self._session_filter_blob(s))
+                kids = children_of(sid) if sid else []
+                kid_match = bool(q and sid and any_descendant_matches(sid))
+                if q and not root_match and not kid_match:
+                    continue
+                # Filter hit on descendant → expand full path (root + intermediates)
+                if q and kid_match and sid:
+                    _filter_expand_id(sid)
+                    expand_ancestors_for_matches(sid)
+
+                cc = int(s.get("child_count") or 0)
+                expanded = bool(sid and sid in self._expanded_session_ids)
+                title_raw = (s.get("title") or "(untitled)")[:48]
+                if cc > 0 and not show_all:
+                    marker = "▾ " if expanded else "▸ "
+                else:
+                    marker = ""
+                title = f"{marker}{title_raw}"
+                meta = root_meta_line(s)
+                tip = self._session_tooltip(s)
+                append_row(s, title=title, meta=meta, tip=tip)
+
+                if (
+                    expanded
+                    and kids
+                    and not show_all
+                    and sid
+                ):
+                    # If only children matched, show matching branches; else all kids
+                    only_matches = bool(q and not root_match and kid_match)
+                    emit_children(
+                        sid, depth=1, filter_only_matches=only_matches
+                    )
+
             if shown == 0:
                 lv.append(ListItem(Label("[dim]No sessions[/dim]"), id=f"si{gen}-empty"))
             elif highlight_index is not None:
@@ -1145,7 +1641,8 @@ class GrokAltApp(App):
             self._populating_list = False
 
     def _auto_select_best_session(self, *, force_render: bool = False) -> None:
-        """Follow newest session for current cwd (tmux side-by-side workflow)."""
+        """Follow newest root session for current cwd (never auto-picks a child)."""
+        # prefer_session_for_cwd already skips child-kind; roots list is extra safety
         best = core.prefer_session_for_cwd(self.sessions, os.getcwd())
         if not best:
             return
@@ -1190,25 +1687,29 @@ class GrokAltApp(App):
 
     def _live_tick_inner(self, *, force: bool = False) -> None:
         try:
-            # Light index for poll (no full line_count over every session file)
-            sessions = core.list_sessions_light() if not force else core.list_sessions()
+            # Light index + graph (spawn edges cached) for poll
+            roots, graph = self._load_sessions_and_graph(light=not force)
         except Exception:
             return
-        index_fp = core.sessions_index_fingerprint(sessions)
+        index_fp = core.sessions_index_fingerprint(roots)
         index_changed = index_fp != self._last_index_fp
         if index_changed:
-            self.sessions = sessions
+            self.sessions = roots
+            self._session_graph = graph
             self._last_index_fp = index_fp
             self.populate_session_list()
+        elif self._session_graph is None:
+            self._session_graph = graph
 
         if self.live_follow and not self._user_pinned_session:
-            best = core.prefer_session_for_cwd(sessions, os.getcwd())
+            # Only auto-select roots (self.sessions is roots-only unless show_all)
+            best = core.prefer_session_for_cwd(self.sessions, os.getcwd())
             if best and (not self.selected or self.selected.get("id") != best.get("id")):
                 self.selected = best
                 self._last_session_fp = ""
                 self._highlight_selected_in_list()
 
-        if not self.selected and sessions:
+        if not self.selected and self.sessions:
             # Nothing selected yet — attach to best match
             if self.live_follow:
                 self._auto_select_best_session(force_render=True)
@@ -1217,12 +1718,16 @@ class GrokAltApp(App):
         if not self.selected:
             return
 
-        # Keep selected dict metadata fresh from list
+        # Keep selected dict metadata fresh from graph / roots
         sid = self.selected.get("id")
-        for s in sessions:
-            if s.get("id") == sid:
-                self.selected = s
-                break
+        found = self._lookup_session(sid)
+        if found is not None:
+            if self.selected.get("_is_nested_child"):
+                found = dict(found)
+                found["_is_nested_child"] = True
+                found["_parent_id"] = self.selected.get("_parent_id")
+                found["_edge_source"] = self.selected.get("_edge_source")
+            self.selected = found
 
         sess_dir = self._sess_dir()
         sess_fp = core.session_fingerprint(sess_dir)
@@ -1251,10 +1756,17 @@ class GrokAltApp(App):
                 pass
             live_tag = "LIVE" if self.live_follow else "paused"
             title = (self.selected.get("title") or "")[:32]
+            nest = ""
+            try:
+                if self.selected and self.selected.get("_is_nested_child"):
+                    pid = (self.selected.get("_parent_id") or "")[:8]
+                    nest = f" · child of {pid or '?'}…"
+            except Exception:
+                nest = ""
             try:
                 self.set_status(
-                    f"[{live_tag}] {sid[:8] if sid else '—'}… · {title} · "
-                    f"auto-refresh {LIVE_POLL_INTERVAL:.0f}s · expand tools · r refresh"
+                    f"[{live_tag}] {sid[:8] if sid else '—'}…{nest} · {title} · "
+                    f"auto-refresh {LIVE_POLL_INTERVAL:.0f}s · o kids · r refresh"
                 )
             except Exception:
                 pass
@@ -1276,15 +1788,43 @@ class GrokAltApp(App):
             return s
         return s[: max_chars - 1] + "…"
 
-    @staticmethod
-    def _session_tooltip(s: dict) -> str:
-        """Hover details for a sidebar session row."""
-        title = (s.get("title") or "(untitled)").strip()
+    def _session_tooltip(self, s: dict) -> str:
+        """Hover details for a sidebar session row.
+
+        Parent with children: lists up to N child descriptions.
+        Nested child: kind, parent id, subagent type/status.
+        """
+        title = (s.get("title") or s.get("description") or "(untitled)").strip()
         lines = [title]
+        sid = (s.get("id") or "").strip()
+        is_child = bool(s.get("_is_nested_child") or s.get("is_child_kind"))
+
+        if is_child:
+            kind = s.get("session_kind") or "child"
+            lines.append(f"kind: {kind}")
+            parent_id = (s.get("_parent_id") or s.get("parent_session_id") or "").strip()
+            if parent_id:
+                lines.append(f"parent: {parent_id}")
+            stype = (s.get("subagent_type") or "").strip()
+            if stype:
+                lines.append(f"type: {stype}")
+            status = (s.get("child_status") or "").strip()
+            if status:
+                lines.append(f"status: {status}")
+            if sid:
+                lines.append(f"id: {sid}")
+            edge = (s.get("_edge_source") or "").strip()
+            if edge:
+                lines.append(f"edge: {edge}")
+            desc = (s.get("description") or "").strip()
+            if desc and desc != title:
+                lines.append("")
+                lines.append(desc)
+            return self._tooltip_text("\n".join(lines))
+
         cwd = (s.get("cwd") or "").strip()
         if cwd:
             lines.append(f"cwd: {cwd}")
-        sid = (s.get("id") or "").strip()
         if sid:
             lines.append(f"id: {sid}")
         model = (s.get("model") or "").strip()
@@ -1298,13 +1838,44 @@ class GrokAltApp(App):
             bits.append(f"{s['events_count']} events")
         if s.get("updates_count"):
             bits.append(f"{s['updates_count']} updates")
+        cc = int(s.get("child_count") or 0)
+        if cc > 0:
+            bits.append(f"{cc} kids")
         if bits:
             lines.append(" · ".join(bits))
         summary = (s.get("summary") or "").strip()
         if summary and summary != title:
             lines.append("")
             lines.append(summary)
-        return GrokAltApp._tooltip_text("\n".join(lines))
+
+        # Parent: list child descriptions from graph
+        graph = self._session_graph
+        if graph is not None and sid and cc > 0:
+            refs = list(graph.children_by_parent.get(sid) or [])
+            if refs:
+                lines.append("")
+                lines.append(f"Children ({len(refs)}):")
+                for ref in refs[:SESSION_TOOLTIP_CHILD_CAP]:
+                    label = (
+                        ref.description
+                        or ref.title
+                        or (ref.session_id[:8] if ref.session_id else "?")
+                    )
+                    st = f" [{ref.status}]" if ref.status else ""
+                    kind = ref.subagent_type or ref.session_kind or ""
+                    kind_s = f" ({kind})" if kind else ""
+                    lines.append(f"  · {label}{kind_s}{st}")
+                more = len(refs) - SESSION_TOOLTIP_CHILD_CAP
+                if more > 0:
+                    lines.append(f"  … +{more} more")
+                lines.append("o / Tab to expand in list")
+                if len(refs) > SESSION_CHILD_VISIBLE_CAP:
+                    lines.append(
+                        f"(list shows first {SESSION_CHILD_VISIBLE_CAP}; "
+                        "select “show all” row to uncap)"
+                    )
+
+        return self._tooltip_text("\n".join(lines))
 
     @staticmethod
     def _prompt_tooltip(index: int, total: int, text: str) -> str:
@@ -1337,13 +1908,63 @@ class GrokAltApp(App):
             return
         key = item.id or ""
         data = self._by_id.get(key)
-        if not isinstance(data, dict) or not data.get("id"):
+        if not isinstance(data, dict):
+            return
+        # Fan-out control: uncap children for one parent (generation-scoped id, not UUID)
+        if data.get("_action") == "show_all_children":
+            parent_id = data.get("parent_id")
+            if isinstance(parent_id, str) and parent_id:
+                self._show_all_children_ids.add(parent_id)
+                self._expanded_session_ids.add(parent_id)
+                self._filter_expanded_session_ids.discard(parent_id)
+                self.populate_session_list()
+                n = 0
+                graph = self._session_graph
+                if graph is not None:
+                    n = len(graph.children_by_parent.get(parent_id) or [])
+                try:
+                    self.set_status(
+                        f"Showing all {n or '?'} children under {parent_id[:8]}… "
+                        f"(fan-out unlock for this parent)"
+                    )
+                except Exception:
+                    pass
+            return
+        if not data.get("id"):
             return
         # User explicitly picked a session — stop auto-jumping away
         self._user_pinned_session = True
         self.selected = data
         self._last_session_fp = ""
         self.load_selected_views(force=True)
+        # Nested child: clear pin status with parent/root context (B polish)
+        try:
+            sid = data.get("id") or ""
+            title = (data.get("title") or data.get("description") or sid[:8])[:36]
+            if data.get("_is_nested_child"):
+                parent = (data.get("_parent_id") or "")[:8]
+                root8 = parent
+                graph = self._session_graph
+                if graph is not None and sid:
+                    try:
+                        root_id = core.resolve_root_session_id(graph, sid)
+                        if root_id:
+                            root8 = root_id[:8]
+                    except Exception:
+                        pass
+                self.set_status(
+                    f"[pin] child of {root8}… · {title} · "
+                    f"id {sid[:8]}… · o/Tab expand · click main to focus panes"
+                )
+            else:
+                cc = int(data.get("child_count") or 0)
+                kids = f" · {cc} kids" if cc else ""
+                self.set_status(
+                    f"[pin] {sid[:8]}… · {title}{kids} · "
+                    f"o/Tab expand · Tab leaves list via click/1–5"
+                )
+        except Exception:
+            pass
 
     def load_selected_views(self, *, force: bool = False, chat_only_if_needed: bool = False) -> None:
         if not self.selected:
@@ -1451,6 +2072,7 @@ class GrokAltApp(App):
             "permission": "red",
             "stream": "magenta",
             "meta": "blue",
+            "subagent": "bright_magenta",
             "other": "white",
         }
         # Cap rows so huge sessions cannot OOM / hang the left pane
@@ -1554,6 +2176,7 @@ class GrokAltApp(App):
             self._prompt_texts = []
             self._chat_tools = []
             self._tool_id_to_key = {}
+            self._subagent_widget_meta = {}
             self._chat_msgs = msgs
             # prompt index -> widget id for scroll (generation-scoped)
             self._prompt_widget_ids: dict[int, str] = {}
@@ -1576,6 +2199,7 @@ class GrokAltApp(App):
             count = 0
             user_n = 0
             tool_n = 0
+            sa_n = 0
             current_prompt = -1  # 0-based; tools after a user msg belong to that turn
             for m in msgs:
                 role = m.get("role", "?")
@@ -1673,15 +2297,23 @@ class GrokAltApp(App):
                             shrink=True,
                         )
                     )
+                elif role == "subagent":
+                    # Collapsible marker from build_chat_view role=subagent.
+                    # Body = summary until expand → resolve_session + capped child chat.
+                    # Env GROK_ALT_EMBED_CHILD_CHATS may prefill m["embedded"] (power path).
+                    sa_n += 1
+                    self._mount_subagent_collapsible(stream, m, gen=gen, sa_n=sa_n)
 
             n_tools = len(self._chat_tools)
             n_open = n_tools if self._tools_expand_all else sum(
                 1 for t in self._chat_tools if t["key"] in self._tools_expanded
             )
+            sa_bit = f" · {sa_n} subagent(s)" if sa_n else ""
             stream.mount(
                 Static(
                     f"[dim]{count} blocks · {user_n} prompt(s) · {n_tools} tool(s) "
-                    f"({n_open} open) · select a prompt = expand that turn · q quits tmux session[/dim]",
+                    f"({n_open} open){sa_bit} · select a prompt = expand that turn · "
+                    f"q quits tmux session[/dim]",
                     classes="chat-footer",
                     markup=True,
                     shrink=True,
@@ -1712,6 +2344,216 @@ class GrokAltApp(App):
     @staticmethod
     def _count_user_msgs(msgs: list[dict]) -> int:
         return sum(1 for m in msgs if m.get("role") == "user")
+
+    def _subagent_collapsible_title(self, marker: dict) -> str:
+        """Header for a subagent spawn/finish collapsible in parent chat.
+
+        Plain text only — dual-code descriptions often contain ``[planner]`` /
+        ``[coder-A]`` which break Rich/Textual markup if treated as tags.
+        """
+        kind = marker.get("kind") or "spawn"
+        desc = (marker.get("description") or "").strip() or "subagent"
+        if len(desc) > 48:
+            desc = desc[:47] + "…"
+        stype = (marker.get("subagent_type") or "").strip()
+        id8 = ((marker.get("child_session_id") or marker.get("subagent_id") or "")[:8])
+        if kind == "finish":
+            status = (marker.get("status") or "done").strip()
+            dur = core.format_duration_ms(marker.get("duration_ms"))
+            bits = [f"✓ Subagent finished ({status}): {desc}"]
+            if stype:
+                bits.append(stype)
+            if dur:
+                bits.append(dur)
+            if id8:
+                bits.append(f"{id8}…")
+            return " · ".join(bits)
+        bits = [f"🐣 Subagent: {desc}"]
+        if stype:
+            bits.append(stype)
+        if id8:
+            bits.append(f"{id8}…")
+        bits.append("expand = load child chat")
+        return " · ".join(bits)
+
+    def _subagent_summary_body(self, marker: dict) -> str:
+        """Summary-only body (no child updates.jsonl) shown before expand.
+
+        Always plain text (mounted with markup=False). Descriptions like
+        ``[planner] Dual-code plan`` must not be parsed as Rich tags or the
+        whole chat layout crashes with MarkupError.
+        """
+        lines: list[str] = []
+        kind = marker.get("kind") or "spawn"
+        cid = marker.get("child_session_id") or marker.get("subagent_id") or "—"
+        lines.append(f"child: {cid}")
+        if marker.get("subagent_type"):
+            lines.append(f"type:  {marker['subagent_type']}")
+        if marker.get("description"):
+            lines.append(f"desc:  {marker['description']}")
+        if marker.get("model"):
+            lines.append(f"model: {marker['model']}")
+        if marker.get("parent_prompt_id"):
+            lines.append(f"prompt_id: {marker['parent_prompt_id']}")
+        if kind == "finish":
+            if marker.get("status"):
+                lines.append(f"status: {marker['status']}")
+            dur = core.format_duration_ms(marker.get("duration_ms"))
+            if dur:
+                lines.append(f"duration: {dur}")
+            if marker.get("tool_calls") is not None:
+                lines.append(f"tools: {marker['tool_calls']}")
+            if marker.get("output_preview"):
+                lines.append(f"output: {marker['output_preview']}")
+        lines.append("")
+        lines.append(
+            "Expand loads full child chat (lazy). "
+            "Select child in sidebar to open its session."
+        )
+        return "\n".join(lines)
+
+    def _mount_subagent_collapsible(
+        self,
+        stream: VerticalScroll,
+        marker: dict,
+        *,
+        gen: int,
+        sa_n: int,
+    ) -> None:
+        """Mount a collapsed subagent header; body is summary until user expands (lazy)."""
+        cid = marker.get("child_session_id") or marker.get("subagent_id") or f"n{sa_n}"
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(cid))[:40]
+        kind = marker.get("kind") or "x"
+        wid = f"sa{gen}-{sa_n}-{kind}-{safe}"
+        if len(wid) > 80:
+            wid = f"sa{gen}-{sa_n}"
+        title = self._subagent_collapsible_title(marker)
+        # Remount gen changes widget ids — preserve open state by child_session_id
+        child_key = str(cid)
+        expanded = child_key in self._subagent_expanded_children
+        body_text = self._subagent_summary_body(marker)
+        # markup=False: child descriptions contain bracket tags like [planner]
+        col = Collapsible(
+            Static(
+                body_text,
+                classes="subagent-body",
+                markup=False,
+                shrink=True,
+            ),
+            title=title,
+            collapsed=not expanded,
+            id=wid,
+            classes="subagent-collapsible",
+        )
+        stream.mount(col)
+        self._subagent_widget_meta[wid] = dict(marker)
+        if expanded:
+            self._subagent_expanded.add(wid)
+            # Re-hydrate lazy body after remount
+            try:
+                self._lazy_load_subagent_body(wid, col)
+            except Exception:
+                pass
+
+    def _lazy_load_subagent_body(self, wid: str, col: Collapsible | None = None) -> None:
+        """On expand: pull build_chat_view(child_dir) once (lazy — not on parent select)."""
+        marker = self._subagent_widget_meta.get(wid) or {}
+        child_id = marker.get("child_session_id") or marker.get("subagent_id")
+        if not child_id or not isinstance(child_id, str):
+            return
+        if col is None:
+            try:
+                col = self.query_one(f"#{wid}", Collapsible)
+            except Exception:
+                return
+        self._subagent_expanded_children.add(child_id)
+
+        summary = self._subagent_summary_body(marker)
+        # Prefer pre-embedded child chat (env power path) without re-resolve
+        child_msgs = marker.get("embedded")
+        if not isinstance(child_msgs, list):
+            child_msgs = None
+            child_dir = core.resolve_session(child_id)
+            if not child_dir:
+                body = (
+                    summary
+                    + f"\n\nERROR: Child session not found on disk: {child_id[:8]}…"
+                )
+                self._set_subagent_collapsible_body(col, body)
+                return
+            try:
+                # Lazy: only now read child's updates.jsonl
+                child_msgs = core.build_chat_view(
+                    child_dir,
+                    max_output_file_chars=min(core.TOOL_FULL_CHARS, 200_000),
+                    full_detail=False,
+                    embed_child_chats=False,
+                )
+            except Exception as e:
+                body = (
+                    summary
+                    + f"\n\nERROR: Failed to load child chat: {type(e).__name__}: {e}"
+                )
+                self._set_subagent_collapsible_body(col, body)
+                return
+
+        self._subagent_loaded.add(child_id)
+        # Plain text only — never inject Rich tags (child content has [brackets]).
+        lines: list[str] = [summary, "", "—— child chat (lazy) ——"]
+        max_blocks = 40
+        shown = child_msgs[:max_blocks]
+        for m in shown:
+            role = m.get("role") or "?"
+            if role == "tool":
+                label = m.get("label") or m.get("title") or m.get("summary") or "tool"
+                status = m.get("status") or ""
+                lines.append(f"  🔧 ({status}) {str(label)[:120]}")
+            elif role in ("user", "human"):
+                text = (m.get("text") or "").strip().replace("\n", " ")
+                if len(text) > 200:
+                    text = text[:199] + "…"
+                lines.append(f"  👤 {text}")
+            elif role in ("assistant", "agent"):
+                text = (m.get("text") or "").strip().replace("\n", " ")
+                if len(text) > 240:
+                    text = text[:239] + "…"
+                lines.append(f"  🤖 {text}")
+            elif role == "system":
+                text = (m.get("text") or "").strip().replace("\n", " ")
+                lines.append(f"  · system: {text[:160]}")
+            elif role == "subagent":
+                text = (m.get("text") or m.get("description") or role)[:120]
+                lines.append(f"  🐣 {text}")
+            else:
+                lines.append(f"  · {role}")
+        if len(child_msgs) > max_blocks:
+            lines.append(
+                f"  … +{len(child_msgs) - max_blocks} more blocks "
+                f"(open child session in sidebar for full view)"
+            )
+        if not child_msgs:
+            lines.append("  (child session has no chat content yet)")
+        self._set_subagent_collapsible_body(col, "\n".join(lines))
+
+    def _set_subagent_collapsible_body(self, col: Collapsible, text: str) -> None:
+        """Replace Collapsible body Static without destroying CollapsibleTitle."""
+        try:
+            contents = col.query_one(Collapsible.Contents)
+            bodies = list(contents.query(".subagent-body"))
+            if bodies:
+                bodies[0].update(text)
+                return
+            contents.mount(
+                Static(text, classes="subagent-body", markup=False, shrink=True)
+            )
+        except Exception:
+            try:
+                for child in col.children:
+                    if isinstance(child, Static):
+                        child.update(text)
+                        return
+            except Exception:
+                pass
 
     def _tool_status_plain(self, status: str) -> str:
         if status == "completed":
@@ -2309,6 +3151,36 @@ class GrokAltApp(App):
         log.write(f"  [cyan]updated[/cyan] {s.get('updated_at') or s.get('last_active_at') or '—'}")
         log.write(f"  [cyan]path[/cyan]   {self._escape(ov.get('path') or '')}")
 
+        # Children section (graph immediate children — no child updates.jsonl reads)
+        try:
+            sid = (
+                (info.get("id") if isinstance(info, dict) else None)
+                or (self.selected.get("id") if self.selected else None)
+                or ""
+            )
+            if sid:
+                child_lines = core.build_overview_children_section(
+                    sess_dir,
+                    sid,
+                    graph=self._session_graph,
+                )
+                if child_lines:
+                    log.write("")
+                    for line in child_lines:
+                        log.write(line)
+                else:
+                    # Still note zero when parent looks like a main with spawns in updates
+                    ut = ov.get("update_types") or {}
+                    n_spawn = int(ut.get("subagent_spawned") or 0)
+                    if n_spawn:
+                        log.write(
+                            f"\n[bold]Children[/bold]  "
+                            f"[dim]{n_spawn} spawn event(s) in updates; "
+                            f"no graph children resolved yet[/dim]"
+                        )
+        except Exception:
+            pass
+
         log.write("\n[bold]Event types[/bold] (events.jsonl)")
         for k, v in list((ov.get("event_types") or {}).items())[:20]:
             log.write(f"  {k:28} {v}")
@@ -2418,6 +3290,20 @@ class GrokAltApp(App):
             extra += f", skipped {n_skip}"
         if n_err:
             extra += f", errors {n_err}"
+        # Nested children (U6): mother-level children/ + optional unassigned
+        child_info = result.get("children") or {}
+        n_child = int(child_info.get("count") or 0) or len(
+            result.get("children_entries") or []
+        )
+        n_child_skip = len(child_info.get("skipped") or [])
+        n_unassigned = len(child_info.get("unassigned") or [])
+        if n_child:
+            extra += f", children nested ({n_child}"
+            if n_unassigned:
+                extra += f", {n_unassigned} unassigned"
+            if n_child_skip:
+                extra += f", {n_child_skip} child skip"
+            extra += ")"
         self.set_status(f"{kind}: {n_ok} turn(s){extra} → {mother}")
         self.notify(f"{kind}: {n_ok} turn(s) → {Path(str(mother)).name}{extra}")
 
@@ -2454,6 +3340,7 @@ class GrokAltApp(App):
                 session_id=sid,
                 session_title=title,
                 require_complete=True,
+                include_children=True,
             )
         except core.TurnIncompleteError as e:
             self.set_status(str(e))
@@ -2470,6 +3357,11 @@ class GrokAltApp(App):
             n = sum(1 for _ in files_dir.iterdir() if _.is_file())
             if n:
                 extra = f" + {n} file(s) in files/"
+        kids_dir = path.parent / "children"
+        if kids_dir.is_dir():
+            n_kids = sum(1 for p in kids_dir.iterdir() if p.is_dir())
+            if n_kids:
+                extra += f" + {n_kids} child session(s) in children/"
         self.set_status(f"Exported turn #{idx + 1} → {path.parent.name}/{path.name}{extra}")
         self.notify(f"Saved {path.parent.name}/{path.name}{extra}")
 

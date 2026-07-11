@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote
@@ -121,11 +122,53 @@ def line_count(path: Path) -> int:
         return 0
 
 
-def list_sessions() -> list[dict]:
-    sessions: list[dict] = []
-    if not SESSIONS_DIR.exists():
-        return sessions
+# ---------------------------------------------------------------------------
+# Session identity / spawn-edge index (U1)
+# ---------------------------------------------------------------------------
 
+CHILD_SESSION_KINDS = frozenset({"subagent", "subagent_resume"})
+
+_SPAWN_OUTPUT_PREVIEW_LEN = 240
+
+
+def _none_if_empty_str(value) -> str | None:
+    """Normalize missing/empty/non-str identity fields to None."""
+    if not isinstance(value, str) or not value:
+        return None
+    return value
+
+
+def load_session_summary_fields(sess_dir: Path) -> dict:
+    """Subset of summary.json fields needed for graph + display."""
+    summary = load_json(sess_dir / "summary.json") or {}
+    if not isinstance(summary, dict):
+        summary = {}
+    kind = _none_if_empty_str(summary.get("session_kind"))
+    parent = _none_if_empty_str(summary.get("parent_session_id"))
+    fork_prompt = _none_if_empty_str(summary.get("fork_parent_prompt_id"))
+    fork_src = _none_if_empty_str(summary.get("fork_context_source"))
+    return {
+        "session_kind": kind,
+        "parent_session_id": parent,
+        "fork_parent_prompt_id": fork_prompt,
+        "fork_context_source": fork_src,
+        "is_child_kind": bool(kind and kind in CHILD_SESSION_KINDS),
+        "generated_title": summary.get("generated_title"),
+        "session_summary": summary.get("session_summary"),
+        "created_at": summary.get("created_at"),
+        "updated_at": summary.get("updated_at") or summary.get("last_active_at"),
+        "current_model_id": summary.get("current_model_id"),
+        "agent_name": summary.get("agent_name"),
+        "num_messages": summary.get("num_messages"),
+        "num_chat_messages": summary.get("num_chat_messages"),
+        "info": summary.get("info") if isinstance(summary.get("info"), dict) else {},
+    }
+
+
+def _iter_session_dirs():
+    """Yield ``(sess_dir, cwd_key, cwd)`` for every UUID session directory on disk."""
+    if not SESSIONS_DIR.exists():
+        return
     for cwd_dir in sorted(SESSIONS_DIR.iterdir()):
         if not cwd_dir.is_dir() or cwd_dir.name.startswith("."):
             continue
@@ -135,37 +178,1257 @@ def list_sessions() -> list[dict]:
         for sess_dir in sorted(cwd_dir.iterdir(), reverse=True):
             if not sess_dir.is_dir() or not UUID_RE.match(sess_dir.name):
                 continue
-            summary = load_json(sess_dir / "summary.json") or {}
-            info = summary.get("info") or {}
-            signals = load_json(sess_dir / "signals.json") or {}
-            sessions.append(
-                {
-                    "id": sess_dir.name,
-                    "cwd": info.get("cwd") or cwd,
-                    "cwd_key": cwd_dir.name,
-                    "title": summary.get("generated_title")
-                    or summary.get("session_summary")
-                    or "(untitled)",
-                    "summary": summary.get("session_summary"),
-                    "created_at": summary.get("created_at"),
-                    "updated_at": summary.get("updated_at")
-                    or summary.get("last_active_at"),
-                    "model": summary.get("current_model_id"),
-                    "agent_name": summary.get("agent_name"),
-                    "num_messages": summary.get("num_messages"),
-                    "num_chat_messages": summary.get("num_chat_messages"),
-                    "events_count": line_count(sess_dir / "events.jsonl"),
-                    "updates_count": line_count(sess_dir / "updates.jsonl"),
-                    "signals": signals if isinstance(signals, dict) else {},
-                    "path": str(sess_dir),
-                }
-            )
+            yield sess_dir, cwd_dir.name, cwd
 
+
+def _session_record(
+    sess_dir: Path,
+    cwd_key: str,
+    cwd: str,
+    *,
+    counts: bool,
+) -> dict:
+    """Build one session dict for list_sessions / list_sessions_light."""
+    fields = load_session_summary_fields(sess_dir)
+    info = fields.get("info") or {}
+    rec: dict = {
+        "id": sess_dir.name,
+        "cwd": info.get("cwd") or cwd,
+        "cwd_key": cwd_key,
+        "title": fields.get("generated_title")
+        or fields.get("session_summary")
+        or "(untitled)",
+        "summary": fields.get("session_summary"),
+        "created_at": fields.get("created_at"),
+        "updated_at": fields.get("updated_at"),
+        "model": fields.get("current_model_id"),
+        "agent_name": fields.get("agent_name"),
+        "num_messages": fields.get("num_messages"),
+        "num_chat_messages": fields.get("num_chat_messages"),
+        "path": str(sess_dir),
+        "session_kind": fields.get("session_kind"),
+        "parent_session_id": fields.get("parent_session_id"),
+        "fork_parent_prompt_id": fields.get("fork_parent_prompt_id"),
+        "fork_context_source": fields.get("fork_context_source"),
+        "is_child_kind": bool(fields.get("is_child_kind")),
+    }
+    if counts:
+        signals = load_json(sess_dir / "signals.json") or {}
+        rec["events_count"] = line_count(sess_dir / "events.jsonl")
+        rec["updates_count"] = line_count(sess_dir / "updates.jsonl")
+        rec["signals"] = signals if isinstance(signals, dict) else {}
+    else:
+        rec["events_count"] = 0
+        rec["updates_count"] = 0
+        rec["signals"] = {}
+    return rec
+
+
+def list_sessions() -> list[dict]:
+    sessions = [
+        _session_record(sess_dir, cwd_key, cwd, counts=True)
+        for sess_dir, cwd_key, cwd in _iter_session_dirs()
+    ]
     sessions.sort(
         key=lambda s: s.get("updated_at") or s.get("created_at") or "",
         reverse=True,
     )
     return sessions
+
+
+def list_sessions_light() -> list[dict]:
+    """Like list_sessions but skip per-file line counts (faster live poll / sidebar)."""
+    sessions = [
+        _session_record(sess_dir, cwd_key, cwd, counts=False)
+        for sess_dir, cwd_key, cwd in _iter_session_dirs()
+    ]
+    sessions.sort(
+        key=lambda s: s.get("updated_at") or s.get("created_at") or "",
+        reverse=True,
+    )
+    return sessions
+
+
+def _updates_mtime_ns(sess_dir: Path) -> int:
+    try:
+        return (sess_dir / "updates.jsonl").stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _spawn_cache_fingerprint(sessions: list[dict]) -> str:
+    """Full index fingerprint for spawn-edge cache invalidation (not just top-12)."""
+    parts = [
+        f"{s.get('id')}:{s.get('updated_at') or ''}"
+        for s in sorted(sessions, key=lambda x: x.get("id") or "")
+    ]
+    return "|".join(parts)
+
+
+def _extract_session_update(row: dict) -> dict | None:
+    """Return the inner update dict from an updates.jsonl row, or None."""
+    if not isinstance(row, dict) or row.get("_parse_error"):
+        return None
+    params = row.get("params")
+    if isinstance(params, dict):
+        update = params.get("update")
+        if isinstance(update, dict):
+            return update
+    update = row.get("update")
+    if isinstance(update, dict):
+        return update
+    # Tolerate flattened / alternate shapes used in tests or older logs.
+    if row.get("sessionUpdate"):
+        return row
+    return None
+
+
+def _truncate_preview(text: str | None, limit: int = _SPAWN_OUTPUT_PREVIEW_LEN) -> str | None:
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        text = str(text)
+    text = text.strip().replace("\n", " ")
+    if not text:
+        return None
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "…"
+
+
+def _coerce_int(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    return None
+
+
+def _empty_spawn_edge(child_session_id: str) -> dict:
+    return {
+        "child_session_id": child_session_id,
+        "subagent_id": None,
+        "parent_prompt_id": None,
+        "subagent_type": None,
+        "description": None,
+        "model": None,
+        "status": None,
+        "duration_ms": None,
+        "tool_calls": None,
+        "output_preview": None,
+    }
+
+
+def _edge_from_spawn(update: dict) -> dict:
+    child = update.get("child_session_id") or update.get("subagent_id") or ""
+    if not isinstance(child, str):
+        child = str(child) if child else ""
+    edge = _empty_spawn_edge(child)
+    sid = update.get("subagent_id")
+    if isinstance(sid, str) and sid:
+        edge["subagent_id"] = sid
+    ppid = update.get("parent_prompt_id")
+    if isinstance(ppid, str) and ppid:
+        edge["parent_prompt_id"] = ppid
+    stype = update.get("subagent_type")
+    if isinstance(stype, str) and stype:
+        edge["subagent_type"] = stype
+    desc = update.get("description")
+    if isinstance(desc, str) and desc:
+        edge["description"] = desc
+    model = update.get("model")
+    if isinstance(model, str) and model:
+        edge["model"] = model
+    return edge
+
+
+def _merge_spawn_fields(edge: dict, update: dict) -> None:
+    """Merge non-null spawn fields into an existing edge (last non-null wins)."""
+    new = _edge_from_spawn(update)
+    for key in (
+        "child_session_id",
+        "subagent_id",
+        "parent_prompt_id",
+        "subagent_type",
+        "description",
+        "model",
+    ):
+        if new.get(key) is not None:
+            edge[key] = new[key]
+
+
+def _finished_fields(update: dict, parent_id: str) -> dict:
+    status = update.get("status")
+    if not isinstance(status, str) or not status:
+        status = None
+    return {
+        "status": status,
+        "duration_ms": _coerce_int(update.get("duration_ms")),
+        "tool_calls": _coerce_int(update.get("tool_calls")),
+        "output_preview": _truncate_preview(update.get("output")),
+        "child_session_id": update.get("child_session_id") or update.get("subagent_id"),
+        "subagent_id": update.get("subagent_id"),
+        # Used only for finished-without-spawn emission; stripped at merge.
+        "parent_session_id": parent_id,
+    }
+
+
+def _merge_spawn_finished(spawn_edge: dict, finished: dict | None) -> dict:
+    edge = dict(spawn_edge)
+    if not finished:
+        return edge
+    for key in ("status", "duration_ms", "tool_calls", "output_preview"):
+        if finished.get(key) is not None:
+            edge[key] = finished[key]
+    sid = finished.get("subagent_id")
+    if edge.get("subagent_id") is None and isinstance(sid, str) and sid:
+        edge["subagent_id"] = sid
+    return edge
+
+
+def _lookup_finished(
+    finished_by_key: dict[str, dict], edge: dict
+) -> dict | None:
+    key = edge.get("child_session_id") or edge.get("subagent_id")
+    fin = finished_by_key.get(key) if key else None
+    if fin is None and edge.get("subagent_id"):
+        fin = finished_by_key.get(edge["subagent_id"])
+    return fin
+
+
+class SpawnEdgeIndex:
+    """Explicit parent→child spawn edge index with mtime-based cache.
+
+    Spawn edges are keyed by ``(parent_id, child_session_id)`` (one record per
+    pair). Finished events live in a separate map and are merged at query time;
+    finished-without-spawn still yields an edge.
+    """
+
+    def __init__(self) -> None:
+        # parent_id -> child_session_id -> edge
+        self._spawn_by_parent: dict[str, dict[str, dict]] = {}
+        self._finished_by_key: dict[str, dict] = {}
+        self._mtime_map: dict[str, int] = {}  # session id -> updates.jsonl mtime_ns
+        self._sessions_fp: str | None = None
+        self._built: bool = False
+        self._as_dict_cache: dict[str, list[dict]] | None = None
+        # Cache-hit accounting (for tests / diagnostics)
+        self.last_build_cache_hit: bool = False
+        self.last_files_read: int = 0
+
+    def invalidate(self) -> None:
+        self._spawn_by_parent = {}
+        self._finished_by_key = {}
+        self._mtime_map = {}
+        self._sessions_fp = None
+        self._built = False
+        self._as_dict_cache = None
+        self.last_build_cache_hit = False
+        self.last_files_read = 0
+
+    def _resolve_sess_dir(self, session: dict) -> Path | None:
+        path = session.get("path")
+        if path:
+            p = Path(path)
+            if p.is_dir():
+                return p
+        sid = session.get("id")
+        if not sid:
+            return None
+        return resolve_session(sid, session.get("cwd_key"))
+
+    def _collect_mtime_map(self, sessions: list[dict]) -> dict[str, int]:
+        mtimes: dict[str, int] = {}
+        for s in sessions:
+            sid = s.get("id") or ""
+            sess_dir = self._resolve_sess_dir(s)
+            if sess_dir is None:
+                mtimes[sid] = 0
+            else:
+                mtimes[sid] = _updates_mtime_ns(sess_dir)
+        return mtimes
+
+    def build(
+        self,
+        sessions: list[dict] | None = None,
+        *,
+        force: bool = False,
+    ) -> "SpawnEdgeIndex":
+        if sessions is None:
+            sessions = list_sessions_light()
+        fp = _spawn_cache_fingerprint(sessions)
+        mtimes = self._collect_mtime_map(sessions)
+        if (
+            not force
+            and self._built
+            and self._sessions_fp == fp
+            and self._mtime_map == mtimes
+        ):
+            self.last_build_cache_hit = True
+            self.last_files_read = 0
+            return self
+
+        spawn_by_parent: dict[str, dict[str, dict]] = {}
+        finished_by_key: dict[str, dict] = {}
+        files_read = 0
+
+        for s in sessions:
+            sess_dir = self._resolve_sess_dir(s)
+            if sess_dir is None:
+                continue
+            updates_path = sess_dir / "updates.jsonl"
+            if not updates_path.exists():
+                continue
+            files_read += 1
+            sess_id = s.get("id") or sess_dir.name
+            for row in iter_jsonl(updates_path):
+                update = _extract_session_update(row)
+                if not update:
+                    continue
+                su = update.get("sessionUpdate")
+                if su == "subagent_spawned":
+                    parent_id = update.get("parent_session_id") or sess_id
+                    if not isinstance(parent_id, str) or not parent_id:
+                        parent_id = sess_id
+                    edge = _edge_from_spawn(update)
+                    child_id = edge["child_session_id"]
+                    if not child_id:
+                        continue
+                    bucket = spawn_by_parent.setdefault(parent_id, {})
+                    existing = bucket.get(child_id)
+                    if existing is None:
+                        bucket[child_id] = edge
+                    else:
+                        _merge_spawn_fields(existing, update)
+                elif su == "subagent_finished":
+                    parent_id = update.get("parent_session_id") or sess_id
+                    if not isinstance(parent_id, str) or not parent_id:
+                        parent_id = sess_id
+                    fin = _finished_fields(update, parent_id)
+                    key = fin.get("child_session_id") or fin.get("subagent_id")
+                    if key:
+                        finished_by_key[str(key)] = fin
+
+        self._spawn_by_parent = spawn_by_parent
+        self._finished_by_key = finished_by_key
+        # Re-snapshot mtimes after scan so concurrent writes during a long build
+        # don't force an immediate thrashing rebuild on the next warm call.
+        self._mtime_map = self._collect_mtime_map(sessions)
+        self._sessions_fp = fp
+        self._built = True
+        self._as_dict_cache = None
+        self.last_build_cache_hit = False
+        self.last_files_read = files_read
+        return self
+
+    def _finished_only_edge(self, fin: dict) -> dict:
+        child = fin.get("child_session_id") or fin.get("subagent_id") or ""
+        if not isinstance(child, str):
+            child = str(child) if child else ""
+        edge = _empty_spawn_edge(child)
+        sid = fin.get("subagent_id")
+        if isinstance(sid, str) and sid:
+            edge["subagent_id"] = sid
+        return _merge_spawn_finished(edge, fin)
+
+    def get(self, parent_id: str) -> list[dict]:
+        """Merged edges for one parent (spawn + finished; finished-only included)."""
+        by_child = self._spawn_by_parent.get(parent_id) or {}
+        out: list[dict] = []
+        covered: set[str] = set()
+        for child_id, edge in by_child.items():
+            covered.add(child_id)
+            if edge.get("subagent_id"):
+                covered.add(edge["subagent_id"])
+            fin = _lookup_finished(self._finished_by_key, edge)
+            out.append(_merge_spawn_finished(edge, fin))
+        for key, fin in self._finished_by_key.items():
+            if fin.get("parent_session_id") != parent_id:
+                continue
+            child = fin.get("child_session_id") or fin.get("subagent_id") or key
+            child_s = str(child) if child is not None else ""
+            if child_s in covered or key in covered:
+                continue
+            if not child_s:
+                continue
+            covered.add(child_s)
+            out.append(self._finished_only_edge(fin))
+        return out
+
+    def as_dict(self) -> dict[str, list[dict]]:
+        """parent_session_id -> list of merged edge dicts (cached until rebuild)."""
+        if self._as_dict_cache is not None:
+            return self._as_dict_cache
+        parents = set(self._spawn_by_parent)
+        for fin in self._finished_by_key.values():
+            pid = fin.get("parent_session_id")
+            if isinstance(pid, str) and pid:
+                parents.add(pid)
+        result = {pid: self.get(pid) for pid in parents}
+        self._as_dict_cache = result
+        return result
+
+    @property
+    def mtime_map(self) -> dict[str, int]:
+        return dict(self._mtime_map)
+
+
+_SPAWN_EDGE_INDEX = SpawnEdgeIndex()
+
+
+def collect_spawn_edges(
+    sessions: list[dict] | None = None,
+    *,
+    force: bool = False,
+) -> dict[str, list[dict]]:
+    """
+    parent_session_id -> list of edge dicts from subagent_spawned (+ finished).
+
+    Cached by full sessions fingerprint + per-session updates.jsonl mtimes.
+    Pass force=True to re-scan. Does not write session files.
+    """
+    return _SPAWN_EDGE_INDEX.build(sessions, force=force).as_dict()
+
+
+def invalidate_spawn_edge_cache() -> None:
+    """Drop the module-level spawn edge index cache."""
+    _SPAWN_EDGE_INDEX.invalidate()
+
+
+# ---------------------------------------------------------------------------
+# Session graph API (U2) — pure dataclasses + functions; no TUI imports
+# ---------------------------------------------------------------------------
+
+
+def _env_flag_truthy(name: str) -> bool:
+    val = os.environ.get(name)
+    if val is None:
+        return False
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+# Session graph policies (U2):
+# - Multi-parent: when multiple spawn parents claim the same child, keep the
+#   lexicographically smallest parent_id (spawn preferred over summary_parent).
+# - Cycles: break by dropping the edge whose child_id is the lexicographically
+#   largest node on the cycle (pre-check + residual DFS).
+# - Defensive mains: never record parent_by_child for a *known* non-child-kind
+#   session (not is_child_kind and session_kind not in CHILD_SESSION_KINDS), so a
+#   bogus spawn cannot demote a main from roots.
+# - Ghost children: edge targets missing from the session index still get a
+#   SessionChildRef (export/U6 may skip missing on disk later).
+# - Orphans: unattached sessions with is_child_kind or session_kind in
+#   CHILD_SESSION_KINDS; mistagged mains without edges stay roots.
+
+
+def _session_is_child_kind(sess: dict) -> bool:
+    """True if session is classified as child-kind (flag or kind set)."""
+    if sess.get("is_child_kind"):
+        return True
+    kind = sess.get("session_kind")
+    return isinstance(kind, str) and kind in CHILD_SESSION_KINDS
+
+
+@dataclass
+class SessionChildRef:
+    """Light child handle for graph consumers (not a full session dict).
+
+    ``immediate_parent_id`` is the edge parent used for drill-down. Sidebar
+    display collapses to the root main via :func:`resolve_root_session_id`;
+    this field preserves the real parent when the chain is nested (resumes).
+    """
+
+    session_id: str
+    cwd_key: str | None = None
+    path: str | None = None
+    title: str | None = None
+    session_kind: str | None = None
+    subagent_type: str | None = None
+    description: str | None = None
+    status: str | None = None  # completed / error / running / unknown
+    parent_prompt_id: str | None = None
+    duration_ms: int | None = None
+    tool_calls: int | None = None
+    updated_at: str | None = None
+    # link provenance
+    edge_source: str = "spawn"  # "spawn" | "summary_parent" | "both"
+    # Coder A: keep true parent for drill-down when display parent is root main
+    immediate_parent_id: str | None = None
+
+
+@dataclass
+class SessionGraph:
+    """Parent/child session graph built from spawn edges + summary parents.
+
+    Roots use **edge reachability**: any id that appears as a child is
+    non-root, except known non-child-kind sessions which are never demoted
+    by malformed edges (defensive main guard). ``session_kind`` is also used
+    for orphan classification.
+
+    ``parent_by_child`` is cycle-free (malformed cycles broken by dropping the
+    max child id on the cycle). Multi-parent spawn conflicts keep the
+    lexicographically smallest parent_id.
+    """
+
+    sessions_by_id: dict[str, dict]
+    children_by_parent: dict[str, list[SessionChildRef]]  # immediate children
+    parent_by_child: dict[str, str]  # child_id -> immediate parent_id
+    roots: list[dict]  # top-level session dicts (sorted like list_sessions)
+    orphans: list[dict]  # child-kind with no known parent
+    child_count: dict[str, int] = field(default_factory=dict)
+    descendant_count: dict[str, int] = field(default_factory=dict)
+
+
+def _spawn_edge_lookup(
+    spawn_edges: dict[str, list[dict]],
+) -> dict[str, tuple[str, dict]]:
+    """child_id -> (parent_id, edge_dict) preferring first parent in sorted order."""
+    by_child: dict[str, list[tuple[str, dict]]] = {}
+    for parent_id, edges in spawn_edges.items():
+        if not isinstance(parent_id, str) or not parent_id:
+            continue
+        if not isinstance(edges, list):
+            continue
+        for edge in edges:
+            if not isinstance(edge, dict):
+                continue
+            child = edge.get("child_session_id") or edge.get("subagent_id")
+            if not isinstance(child, str) or not child:
+                continue
+            if child == parent_id:
+                continue  # self-loop
+            by_child.setdefault(child, []).append((parent_id, edge))
+    chosen: dict[str, tuple[str, dict]] = {}
+    for child, candidates in by_child.items():
+        # Deterministic: prefer lexicographically smallest parent_id
+        candidates.sort(key=lambda t: t[0])
+        chosen[child] = candidates[0]
+    return chosen
+
+
+def _would_create_cycle(parent_by_child: dict[str, str], child: str, parent: str) -> bool:
+    """True if setting parent_by_child[child]=parent would introduce a cycle."""
+    if child == parent:
+        return True
+    seen: set[str] = set()
+    cur: str | None = parent
+    while cur is not None:
+        if cur == child:
+            return True
+        if cur in seen:
+            return True  # pre-existing cycle; treat as unsafe
+        seen.add(cur)
+        cur = parent_by_child.get(cur)
+    return False
+
+
+def _break_cycles_in_parent_map(parent_by_child: dict[str, str]) -> None:
+    """Remove edges that close cycles, deterministically (drop highest child id).
+
+    Walks every node; when a cycle is found, deletes the edge for the
+    lexicographically largest node id on the cycle so the map is a forest.
+    """
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def dfs(node: str, stack: list[str]) -> None:
+        if node in visited:
+            return
+        if node in visiting:
+            # Cycle: stack segment from first occurrence of node
+            try:
+                idx = stack.index(node)
+            except ValueError:
+                return
+            cycle_nodes = stack[idx:]
+            # Drop parent edge of the max id on the cycle
+            drop = max(cycle_nodes)
+            parent_by_child.pop(drop, None)
+            return
+        visiting.add(node)
+        stack.append(node)
+        p = parent_by_child.get(node)
+        if p is not None:
+            dfs(p, stack)
+        stack.pop()
+        visiting.discard(node)
+        visited.add(node)
+
+    for nid in list(parent_by_child.keys()):
+        if nid not in visited:
+            dfs(nid, [])
+
+
+def _child_ref_from_session(
+    sess: dict,
+    *,
+    parent_id: str,
+    edge_source: str,
+    spawn_meta: dict | None = None,
+) -> SessionChildRef:
+    meta = spawn_meta or {}
+    status = meta.get("status")
+    if status is None:
+        status = None
+    elif not isinstance(status, str):
+        status = str(status) if status else None
+    return SessionChildRef(
+        session_id=sess["id"],
+        cwd_key=sess.get("cwd_key"),
+        path=sess.get("path"),
+        title=sess.get("title"),
+        session_kind=sess.get("session_kind"),
+        subagent_type=meta.get("subagent_type"),
+        description=meta.get("description"),
+        status=status,
+        parent_prompt_id=meta.get("parent_prompt_id") or sess.get("fork_parent_prompt_id"),
+        duration_ms=_coerce_int(meta.get("duration_ms")),
+        tool_calls=_coerce_int(meta.get("tool_calls")),
+        updated_at=sess.get("updated_at"),
+        edge_source=edge_source,
+        immediate_parent_id=parent_id,
+    )
+
+
+def _child_ref_unknown(
+    child_id: str,
+    *,
+    parent_id: str,
+    edge_source: str,
+    spawn_meta: dict | None = None,
+) -> SessionChildRef:
+    """Child id referenced by an edge but missing from the session index."""
+    meta = spawn_meta or {}
+    status = meta.get("status")
+    if status is not None and not isinstance(status, str):
+        status = str(status) if status else None
+    return SessionChildRef(
+        session_id=child_id,
+        cwd_key=None,
+        path=None,
+        title=meta.get("description") or child_id,
+        session_kind=None,
+        subagent_type=meta.get("subagent_type"),
+        description=meta.get("description"),
+        status=status if isinstance(status, str) or status is None else None,
+        parent_prompt_id=meta.get("parent_prompt_id"),
+        duration_ms=_coerce_int(meta.get("duration_ms")),
+        tool_calls=_coerce_int(meta.get("tool_calls")),
+        updated_at=None,
+        edge_source=edge_source,
+        immediate_parent_id=parent_id,
+    )
+
+
+def build_session_graph(
+    sessions: list[dict] | None = None,
+    *,
+    spawn_edges: dict[str, list[dict]] | None = None,
+    show_all: bool | None = None,
+) -> SessionGraph:
+    """
+    Build a :class:`SessionGraph` from session records and spawn edges.
+
+    ``show_all``: if True (or env ``GROK_ALT_SHOW_ALL_SESSIONS`` truthy), roots
+    are all sessions (flat debug). Default False: roots exclude any id that
+    appears as a child (edge reachability) **and** exclude unresolved
+    child-kind orphans from roots (orphans listed separately). Known
+    non-child-kind sessions are never demoted by bad edges (defensive guard).
+
+    Edge sources (union):
+      - spawn: parent ``subagent_spawned`` / finished edges
+      - summary_parent: ``summary.parent_session_id`` when parent id is known
+
+    When both agree on the same parent, ``edge_source`` is ``\"both\"``.
+    Prefer spawn parent when they disagree. Multi-parent spawn conflicts keep
+    the lexicographically smallest parent_id. Cycles are broken by dropping
+    the max child id on the cycle (see :func:`_break_cycles_in_parent_map`).
+
+    Ghost children (edge target missing from index) still get a light
+    :class:`SessionChildRef`. Display parent collapses to the root main via
+    :func:`resolve_root_session_id`; each ref carries ``immediate_parent_id``.
+    """
+    if sessions is None:
+        sessions = list_sessions()
+    if spawn_edges is None:
+        spawn_edges = collect_spawn_edges(sessions)
+
+    if show_all is None:
+        show_all = _env_flag_truthy("GROK_ALT_SHOW_ALL_SESSIONS")
+
+    sessions_by_id: dict[str, dict] = {}
+    for s in sessions:
+        sid = s.get("id")
+        if isinstance(sid, str) and sid:
+            sessions_by_id[sid] = s
+
+    spawn_by_child = _spawn_edge_lookup(spawn_edges)
+
+    # candidate immediate parent per child: prefer spawn over summary when conflict
+    # child -> (parent_id, edge_source, spawn_meta|None)
+    candidates: dict[str, tuple[str, str, dict | None]] = {}
+
+    for child_id, (parent_id, edge) in spawn_by_child.items():
+        # Attach even when parent is missing from index (parent may be known only
+        # as id); still record edge. Root filtering uses parent_by_child keys.
+        if parent_id not in sessions_by_id and child_id not in sessions_by_id:
+            # Neither endpoint known — skip noise
+            continue
+        # Defensive: never demote a known main / non-child-kind via a bad edge.
+        child_sess = sessions_by_id.get(child_id)
+        if child_sess is not None and not _session_is_child_kind(child_sess):
+            continue
+        candidates[child_id] = (parent_id, "spawn", edge)
+
+    for child_id, sess in sessions_by_id.items():
+        # Defensive: same guard for summary parent links
+        if not _session_is_child_kind(sess):
+            # Non-child-kind: only merge "both" if already candidate via spawn
+            # (spawn path already skipped mains, so nothing to do here).
+            continue
+        summary_parent = sess.get("parent_session_id")
+        if not isinstance(summary_parent, str) or not summary_parent:
+            continue
+        if summary_parent == child_id:
+            continue
+        # Only link when parent exists in the session index (known session)
+        if summary_parent not in sessions_by_id:
+            continue
+        if child_id in candidates:
+            cur_parent, cur_src, meta = candidates[child_id]
+            if cur_parent == summary_parent:
+                candidates[child_id] = (cur_parent, "both", meta)
+            # else keep spawn (preferred)
+            continue
+        candidates[child_id] = (summary_parent, "summary_parent", None)
+
+    # Assign parents in deterministic order; skip edges that would cycle
+    parent_by_child: dict[str, str] = {}
+    edge_meta: dict[str, tuple[str, dict | None]] = {}  # child -> (source, spawn_meta)
+
+    for child_id in sorted(candidates.keys()):
+        parent_id, source, meta = candidates[child_id]
+        # Re-check defensive guard (candidates should already be clean)
+        child_sess = sessions_by_id.get(child_id)
+        if child_sess is not None and not _session_is_child_kind(child_sess):
+            continue
+        if _would_create_cycle(parent_by_child, child_id, parent_id):
+            continue
+        parent_by_child[child_id] = parent_id
+        edge_meta[child_id] = (source, meta)
+
+    _break_cycles_in_parent_map(parent_by_child)
+    # Drop meta for any edges removed by cycle break
+    for child_id in list(edge_meta.keys()):
+        if child_id not in parent_by_child:
+            del edge_meta[child_id]
+
+    # Build SessionChildRef lists (immediate children only)
+    children_by_parent: dict[str, list[SessionChildRef]] = {}
+    for child_id, parent_id in parent_by_child.items():
+        source, meta = edge_meta.get(child_id, ("spawn", None))
+        if child_id in sessions_by_id:
+            ref = _child_ref_from_session(
+                sessions_by_id[child_id],
+                parent_id=parent_id,
+                edge_source=source,
+                spawn_meta=meta,
+            )
+        else:
+            # Ghost: edge target missing from index — still keep a light ref
+            ref = _child_ref_unknown(
+                child_id,
+                parent_id=parent_id,
+                edge_source=source,
+                spawn_meta=meta,
+            )
+        children_by_parent.setdefault(parent_id, []).append(ref)
+
+    # Sort children under each parent: newest first (like list_sessions), then id
+    def _child_sort_key(ref: SessionChildRef) -> tuple:
+        return (ref.updated_at or "", ref.session_id)
+
+    for parent_id, refs in children_by_parent.items():
+        refs.sort(key=_child_sort_key, reverse=True)
+
+    child_ids = set(parent_by_child.keys())
+
+    # Orphans: child-kind sessions with no known parent edge
+    orphans: list[dict] = []
+    for sid, sess in sessions_by_id.items():
+        if sid in child_ids:
+            continue
+        if _session_is_child_kind(sess):
+            orphans.append(sess)
+    orphans.sort(
+        key=lambda s: s.get("updated_at") or s.get("created_at") or "",
+        reverse=True,
+    )
+    orphan_ids = {s["id"] for s in orphans if s.get("id")}
+
+    # Roots: edge reachability — not a child; hide unresolved child-kind orphans
+    if show_all:
+        roots = list(sessions)  # already sorted like list_sessions
+    else:
+        roots = [
+            s
+            for s in sessions
+            if s.get("id") not in child_ids and s.get("id") not in orphan_ids
+        ]
+
+    # Counts — dense zeros so badges can index without .get
+    child_count = {pid: len(refs) for pid, refs in children_by_parent.items()}
+    for sid in sessions_by_id:
+        child_count.setdefault(sid, 0)
+
+    descendant_count: dict[str, int] = {}
+
+    def _desc_count(node_id: str, stack: set[str]) -> int:
+        if node_id in descendant_count:
+            return descendant_count[node_id]
+        if node_id in stack:
+            descendant_count[node_id] = 0
+            return 0
+        stack.add(node_id)
+        total = 0
+        for ref in children_by_parent.get(node_id, []):
+            total += 1 + _desc_count(ref.session_id, stack)
+        stack.discard(node_id)
+        descendant_count[node_id] = total
+        return total
+
+    for sid in sessions_by_id:
+        _desc_count(sid, set())
+    # Also count for parents that only appear as edge endpoints
+    for pid in children_by_parent:
+        _desc_count(pid, set())
+
+    return SessionGraph(
+        sessions_by_id=sessions_by_id,
+        children_by_parent=children_by_parent,
+        parent_by_child=parent_by_child,
+        roots=roots,
+        orphans=orphans,
+        child_count=child_count,
+        descendant_count=descendant_count,
+    )
+
+
+def resolve_root_session_id(graph: SessionGraph, session_id: str) -> str:
+    """Walk ``parent_by_child`` until root; identity if already root / unknown.
+
+    Cycle-safe: if a cycle is encountered (should not happen after build),
+    returns the lexicographically smallest id seen on the walk.
+    """
+    if not session_id:
+        return session_id
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    cur = session_id
+    while cur in graph.parent_by_child:
+        if cur in seen_set:
+            # Malformed residual cycle — break deterministically
+            return min(seen_set)
+        seen.append(cur)
+        seen_set.add(cur)
+        cur = graph.parent_by_child[cur]
+    return cur
+
+
+def get_children(
+    graph: SessionGraph,
+    parent_id: str,
+    *,
+    recursive: bool = False,
+) -> list[SessionChildRef]:
+    """Immediate children of ``parent_id``, or full subtree if ``recursive``.
+
+    Recursive walk is cycle-safe and returns each descendant at most once
+    (pre-order: parent’s immediate children left-to-right, then their trees).
+    """
+    immediate = list(graph.children_by_parent.get(parent_id) or [])
+    if not recursive:
+        return immediate
+
+    out: list[SessionChildRef] = []
+    seen: set[str] = set()
+
+    def walk(pid: str) -> None:
+        for ref in graph.children_by_parent.get(pid) or []:
+            cid = ref.session_id
+            if cid in seen:
+                continue
+            seen.add(cid)
+            out.append(ref)
+            walk(cid)
+
+    walk(parent_id)
+    return out
+
+
+def list_child_refs_for_session(
+    session_id: str,
+    graph: SessionGraph | None = None,
+) -> list[SessionChildRef]:
+    """Immediate children of ``session_id`` as light :class:`SessionChildRef` list.
+
+    Builds a graph from disk when ``graph`` is omitted (uses spawn-edge cache).
+    """
+    if not session_id:
+        return []
+    if graph is None:
+        graph = build_session_graph()
+    return get_children(graph, session_id, recursive=False)
+
+
+def _rich_escape_text(text: str | None) -> str:
+    """Escape ``[`` / ``]`` so Rich markup does not treat agent labels as tags.
+
+    Dual-code descriptions are often ``[planner] Dual-code plan`` — unescaped
+    that opens a fake style and later ``[/dim]`` raises MarkupError.
+    """
+    if not text:
+        return ""
+    return str(text).replace("[", "\\[").replace("]", "\\]")
+
+
+def build_overview_children_section(
+    sess_dir: Path,
+    session_id: str,
+    graph: SessionGraph | None = None,
+) -> list[str]:
+    """Rich-markup lines for the Overview **Children** section.
+
+    Lists immediate children (id8, type, description, status, link meta).
+    Empty list when the session has no children (caller may skip the section).
+    Does not read child ``updates.jsonl`` bodies — only graph / spawn-edge data.
+
+    All dynamic fields are escaped for Rich (bracket-heavy dual-code titles).
+    """
+    refs = list_child_refs_for_session(session_id, graph=graph)
+    if not refs:
+        return []
+
+    lines: list[str] = [
+        f"[bold]Children[/bold]  ({len(refs)} immediate)",
+    ]
+    for i, ref in enumerate(refs, 1):
+        id8 = _rich_escape_text((ref.session_id or "")[:8])
+        stype = _rich_escape_text(ref.subagent_type or ref.session_kind or "—")
+        desc = (ref.description or ref.title or "").strip() or "—"
+        if len(desc) > 72:
+            desc = desc[:71] + "…"
+        desc = _rich_escape_text(desc)
+        status = _rich_escape_text(ref.status or "unknown")
+        # Use parentheses for type — square brackets would be style tags.
+        bits = [f"  {i}. [cyan]{id8}[/cyan]", f"({stype})", status]
+        dur = format_duration_ms(ref.duration_ms)
+        if dur:
+            bits.append(_rich_escape_text(dur))
+        if ref.tool_calls is not None:
+            bits.append(f"{ref.tool_calls} tools")
+        lines.append(" · ".join(bits))
+        lines.append(f"     {desc}")
+        meta_bits: list[str] = []
+        if ref.edge_source:
+            meta_bits.append(f"via {_rich_escape_text(ref.edge_source)}")
+        if ref.parent_prompt_id:
+            meta_bits.append(f"prompt={_rich_escape_text(ref.parent_prompt_id[:12])}")
+        if ref.immediate_parent_id and ref.immediate_parent_id != session_id:
+            meta_bits.append(
+                f"parent={_rich_escape_text((ref.immediate_parent_id or '')[:8])}"
+            )
+        if not ref.path:
+            meta_bits.append("missing on disk")
+        if meta_bits:
+            lines.append(f"     [dim]{' · '.join(meta_bits)}[/dim]")
+    return lines
+
+
+def _remember_spawn_meta(
+    spawn_meta: dict[str, dict],
+    *,
+    child: str | None,
+    sid: str | None,
+    description: str | None,
+    subagent_type: str | None,
+    model: str | None = None,
+) -> None:
+    meta = {
+        "description": description,
+        "subagent_type": subagent_type,
+        "model": model,
+    }
+    if isinstance(child, str) and child:
+        spawn_meta[child] = meta
+    if isinstance(sid, str) and sid and sid not in spawn_meta:
+        spawn_meta[sid] = meta
+
+
+def _lookup_spawn_meta(
+    spawn_meta: dict[str, dict],
+    *,
+    child: str | None,
+    sid: str | None,
+) -> dict:
+    if isinstance(child, str) and child and child in spawn_meta:
+        return spawn_meta[child]
+    if isinstance(sid, str) and sid and sid in spawn_meta:
+        return spawn_meta[sid]
+    return {}
+
+
+def _enrich_finish_fields(
+    update: dict,
+    prior: dict,
+) -> tuple[str | None, str | None, str | None]:
+    """Return (description, subagent_type, model), filling gaps from spawn prior."""
+    desc = update.get("description")
+    if not isinstance(desc, str) or not desc.strip():
+        desc = prior.get("description")
+    if not isinstance(desc, str) or not desc.strip():
+        desc = None
+    elif isinstance(desc, str):
+        desc = desc.strip()
+
+    stype = update.get("subagent_type")
+    if not isinstance(stype, str) or not stype.strip():
+        stype = prior.get("subagent_type")
+    if not isinstance(stype, str) or not stype.strip():
+        stype = None
+
+    model = update.get("model")
+    if not isinstance(model, str) or not model.strip():
+        model = prior.get("model")
+    if not isinstance(model, str) or not model.strip():
+        model = None
+    return desc, stype, model
+
+
+def iter_subagent_markers(sess_dir: Path) -> list[dict]:
+    """Ordered spawn/finish markers from a parent session's ``updates.jsonl``.
+
+    Each marker is a dict with at least:
+      - ``kind``: ``\"spawn\"`` | ``\"finish\"``
+      - ``sessionUpdate``: ``subagent_spawned`` | ``subagent_finished``
+      - ``child_session_id``: str | None
+      - ``parent_prompt_id``: str | None
+      - ``subagent_id``, ``subagent_type``, ``description``, ``status``,
+        ``duration_ms``, ``tool_calls``, ``output_preview`` (when present)
+      - ``update_index``: 0-based line index in updates.jsonl
+      - ``prompt_index``: 0-based user prompt index active when marker fired
+        (-1 if before any real user prompt)
+      - ``message_offset``: count of chat blocks flushed by :func:`build_chat_view`
+        logic *before* this marker (insert/position index in the chat stream)
+
+    Finish markers inherit ``description`` / ``subagent_type`` from a prior spawn
+    for the same child when the finish update omits them.
+
+    Only reads the **parent** session stream — never opens child session dirs
+    (lazy for large fan-out).
+    """
+    markers: list[dict] = []
+    prompt_index = -1
+    update_index = -1
+    # Mirror build_chat_view flush accounting so message_offset aligns with chat blocks.
+    msg_count = 0
+    has_user_buf = False
+    has_agent_buf = False
+    open_tool_count = 0
+    spawn_meta: dict[str, dict] = {}
+
+    def flush_user() -> None:
+        nonlocal msg_count, has_user_buf
+        if has_user_buf:
+            msg_count += 1
+            has_user_buf = False
+
+    def flush_agent() -> None:
+        nonlocal msg_count, has_agent_buf
+        if has_agent_buf:
+            msg_count += 1
+            has_agent_buf = False
+
+    def flush_all_tools() -> None:
+        nonlocal msg_count, open_tool_count
+        msg_count += open_tool_count
+        open_tool_count = 0
+
+    for up in iter_jsonl(sess_dir / "updates.jsonl"):
+        update_index += 1
+        if up.get("_parse_error"):
+            continue
+        update = ((up.get("params") or {}).get("update")) or {}
+        if not isinstance(update, dict):
+            continue
+        su = update.get("sessionUpdate")
+        if su == "user_message_chunk":
+            if is_system_reminder_user_update(update):
+                continue
+            # Next user turn: seal prior tools + agent (same as build_chat_view)
+            flush_all_tools()
+            flush_agent()
+            prompt_index += 1
+            has_user_buf = True
+            continue
+        if su == "agent_message_chunk":
+            flush_user()
+            has_agent_buf = True
+            continue
+        if su == "tool_call":
+            flush_user()
+            flush_agent()
+            open_tool_count += 1
+            continue
+        if su == "tool_call_update":
+            # Orphan update without open tool still emits one block in chat view
+            if open_tool_count == 0 and not update.get("toolCallId"):
+                flush_user()
+                flush_agent()
+                msg_count += 1
+            continue
+        if su == "turn_completed":
+            flush_all_tools()
+            flush_user()
+            flush_agent()
+            msg_count += 1  # system "— turn completed —"
+            continue
+        if su not in ("subagent_spawned", "subagent_finished"):
+            continue
+
+        # Same as emit_subagent_marker: flush user/agent, keep tools open
+        flush_user()
+        flush_agent()
+        message_offset = msg_count
+
+        child = _subagent_child_id(update)
+        ppid = update.get("parent_prompt_id")
+        if not isinstance(ppid, str) or not ppid:
+            ppid = None
+        sid = update.get("subagent_id")
+        if not isinstance(sid, str) or not sid:
+            sid = None
+        model = update.get("model") if isinstance(update.get("model"), str) else None
+        status = update.get("status")
+        if not isinstance(status, str) or not status:
+            status = None
+
+        if su == "subagent_spawned":
+            stype = update.get("subagent_type")
+            if not isinstance(stype, str) or not stype:
+                stype = None
+            desc = update.get("description")
+            if not isinstance(desc, str) or not desc:
+                desc = None
+            _remember_spawn_meta(
+                spawn_meta,
+                child=child,
+                sid=sid,
+                description=desc,
+                subagent_type=stype,
+                model=model,
+            )
+            kind = "spawn"
+            title_src = update
+        else:
+            prior = _lookup_spawn_meta(spawn_meta, child=child, sid=sid)
+            desc, stype, model = _enrich_finish_fields(update, prior)
+            kind = "finish"
+            # Use enriched fields for title/detail when finish omits them
+            title_src = dict(update)
+            if desc and not (isinstance(update.get("description"), str) and update.get("description")):
+                title_src["description"] = desc
+            if stype and not (isinstance(update.get("subagent_type"), str) and update.get("subagent_type")):
+                title_src["subagent_type"] = stype
+
+        markers.append(
+            {
+                "kind": kind,
+                "sessionUpdate": su,
+                "child_session_id": child,
+                "parent_prompt_id": ppid,
+                "subagent_id": sid,
+                "subagent_type": stype,
+                "description": desc,
+                "status": status,
+                "duration_ms": _coerce_int(update.get("duration_ms")),
+                "tool_calls": _coerce_int(update.get("tool_calls")),
+                "output_preview": (
+                    _truncate_preview(update.get("output"))
+                    if su == "subagent_finished"
+                    else None
+                ),
+                "model": model,
+                "update_index": update_index,
+                "prompt_index": prompt_index,
+                "message_offset": message_offset,
+                "title": format_update_title(title_src, su),
+                "detail": summarize_update(title_src, su),
+            }
+        )
+        # role=subagent block itself is one chat message
+        msg_count += 1
+    return markers
+
+
+def list_sessions_rooted(
+    sessions: list[dict] | None = None,
+    *,
+    spawn_edges: dict[str, list[dict]] | None = None,
+    show_all: bool | None = None,
+    light: bool = False,
+) -> tuple[list[dict], SessionGraph]:
+    """Convenience: ``list_sessions()`` + :func:`build_session_graph`.
+
+    Returns ``(roots, graph)``. When ``sessions`` is omitted, loads from disk
+    via :func:`list_sessions` or :func:`list_sessions_light` when
+    ``light=True`` (U3 poll path). Spawn edges still come from cache / inject.
+    """
+    if sessions is None:
+        sessions = list_sessions_light() if light else list_sessions()
+    graph = build_session_graph(
+        sessions, spawn_edges=spawn_edges, show_all=show_all
+    )
+    return graph.roots, graph
+
+
+def list_sessions_for_ui(
+    sessions: list[dict] | None = None,
+    *,
+    show_all: bool | None = None,
+    light: bool = False,
+) -> list[dict]:
+    """Roots only unless ``show_all`` / ``GROK_ALT_SHOW_ALL_SESSIONS``.
+
+    Each returned dict is a shallow copy of the session record with:
+      - ``child_count``: immediate children (int)
+      - ``descendant_count``: full subtree size (int)
+
+    Does not mutate the underlying session records. Uses
+    :func:`list_sessions_rooted` / :func:`build_session_graph` (spawn-edge
+    cache) — no reimplemented edge logic.
+
+    Note: TUI still uses :func:`list_sessions` / light for U3; U4 should switch
+    sidebar refresh to this helper (or ``list_sessions_rooted``) so nesting is
+    not half-broken before expand/inspect lands.
+    """
+    roots, graph = list_sessions_rooted(
+        sessions, show_all=show_all, light=light
+    )
+    out: list[dict] = []
+    for s in roots:
+        entry = dict(s)
+        sid = s.get("id")
+        if isinstance(sid, str) and sid:
+            entry["child_count"] = int(graph.child_count.get(sid, 0) or 0)
+            entry["descendant_count"] = int(
+                graph.descendant_count.get(sid, 0) or 0
+            )
+        else:
+            entry["child_count"] = 0
+            entry["descendant_count"] = 0
+        out.append(entry)
+    return out
 
 
 def resolve_session(session_id: str, cwd_key: str | None = None) -> Path | None:
@@ -208,73 +1471,43 @@ def session_fingerprint(sess_dir: Path | None) -> str:
 
 
 def sessions_index_fingerprint(sessions: list[dict] | None = None) -> str:
-    """Detect new/updated sessions without fully re-rendering every tick."""
+    """Detect new/updated sessions without fully re-rendering every tick.
+
+    First 12 newest entries are enough for live-follow in tmux. When entries
+    carry ``child_count`` (e.g. from :func:`list_sessions_for_ui`), it is
+    included so the sidebar can refresh when children appear under a root
+    without re-scanning spawn edges here (cheap string field only).
+    """
     if sessions is None:
         sessions = list_sessions()
-    # First 12 newest are enough for live-follow in tmux
     parts = []
     for s in sessions[:12]:
         # Prefer cheap metadata over line counts (list_sessions may still count lines once)
+        cc = s.get("child_count")
+        cc_part = "" if cc is None else str(cc)
         parts.append(
-            f"{s.get('id')}:{s.get('updated_at') or ''}:{s.get('events_count')}:{s.get('updates_count')}"
+            f"{s.get('id')}:{s.get('updated_at') or ''}:{s.get('events_count')}:"
+            f"{s.get('updates_count')}:{cc_part}"
         )
     return "|".join(parts)
 
 
-def list_sessions_light() -> list[dict]:
-    """Like list_sessions but skip per-file line counts (faster live poll / sidebar)."""
-    sessions: list[dict] = []
-    if not SESSIONS_DIR.exists():
-        return sessions
-
-    for cwd_dir in sorted(SESSIONS_DIR.iterdir()):
-        if not cwd_dir.is_dir() or cwd_dir.name.startswith("."):
-            continue
-        if cwd_dir.name == "session_search.sqlite":
-            continue
-        cwd = decode_cwd_key(cwd_dir.name)
-        for sess_dir in sorted(cwd_dir.iterdir(), reverse=True):
-            if not sess_dir.is_dir() or not UUID_RE.match(sess_dir.name):
-                continue
-            summary = load_json(sess_dir / "summary.json") or {}
-            info = summary.get("info") or {}
-            sessions.append(
-                {
-                    "id": sess_dir.name,
-                    "cwd": info.get("cwd") or cwd,
-                    "cwd_key": cwd_dir.name,
-                    "title": summary.get("generated_title")
-                    or summary.get("session_summary")
-                    or "(untitled)",
-                    "summary": summary.get("session_summary"),
-                    "created_at": summary.get("created_at"),
-                    "updated_at": summary.get("updated_at")
-                    or summary.get("last_active_at"),
-                    "model": summary.get("current_model_id"),
-                    "agent_name": summary.get("agent_name"),
-                    "num_messages": summary.get("num_messages"),
-                    "num_chat_messages": summary.get("num_chat_messages"),
-                    "events_count": 0,
-                    "updates_count": 0,
-                    "signals": {},
-                    "path": str(sess_dir),
-                }
-            )
-
-    sessions.sort(
-        key=lambda s: s.get("updated_at") or s.get("created_at") or "",
-        reverse=True,
-    )
-    return sessions
-
-
 def prefer_session_for_cwd(sessions: list[dict], cwd: str | None = None) -> dict | None:
-    """Pick the most recently updated session for a working directory."""
+    """Pick the most recently updated session for a working directory.
+
+    Ignores child-kind sessions when choosing the live-follow target so a pure
+    subagent never wins over a main/root for the same cwd. If the caller
+    already passes a roots-only list (e.g. from :func:`list_sessions_for_ui`),
+    filtering is a no-op and behavior is unchanged. If every entry is
+    child-kind, falls back to the full list so something is still selected.
+    """
     if not sessions:
         return None
+    eligible = [s for s in sessions if not _session_is_child_kind(s)]
+    pool = eligible if eligible else sessions
     target = os.path.realpath(cwd or os.getcwd())
     matches: list[dict] = []
-    for s in sessions:
+    for s in pool:
         scwd = s.get("cwd") or ""
         try:
             if os.path.realpath(scwd) == target:
@@ -283,8 +1516,8 @@ def prefer_session_for_cwd(sessions: list[dict], cwd: str | None = None) -> dict
             if scwd == cwd:
                 matches.append(s)
     if matches:
-        return matches[0]  # sessions are sorted newest-first
-    return sessions[0]
+        return matches[0]  # sessions / pool are sorted newest-first
+    return pool[0]
 
 
 def categorize_event(etype: str) -> str:
@@ -310,6 +1543,9 @@ def categorize_update(su: str) -> str:
         return "tool"
     if su == "turn_completed":
         return "turn"
+    if su in ("subagent_spawned", "subagent_finished"):
+        # Distinct from "phase" so phase-hide does not drop child markers.
+        return "subagent"
     if su in ("plan", "session_recap"):
         return "meta"
     return "other"
@@ -356,6 +1592,52 @@ def summarize_event(ev: dict) -> str:
     return " · ".join(parts)
 
 
+def format_duration_ms(ms: int | None) -> str:
+    """Human duration from milliseconds (empty string if unknown)."""
+    if ms is None:
+        return ""
+    try:
+        n = int(ms)
+    except (TypeError, ValueError):
+        return ""
+    if n < 0:
+        return ""
+    if n < 1000:
+        return f"{n}ms"
+    secs = n / 1000.0
+    if secs < 60:
+        return f"{secs:.1f}s".replace(".0s", "s")
+    mins = int(secs // 60)
+    rem = secs - mins * 60
+    if mins < 60:
+        return f"{mins}m{int(rem)}s" if rem >= 1 else f"{mins}m"
+    hours = mins // 60
+    mins = mins % 60
+    return f"{hours}h{mins}m"
+
+
+def _subagent_child_id(update: dict) -> str | None:
+    for key in ("child_session_id", "subagent_id"):
+        val = update.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+def _subagent_label(update: dict) -> str:
+    """Best short human label for a subagent spawn/finish update."""
+    desc = update.get("description")
+    if isinstance(desc, str) and desc.strip():
+        return desc.strip()
+    stype = update.get("subagent_type")
+    if isinstance(stype, str) and stype.strip():
+        return stype.strip()
+    child = _subagent_child_id(update)
+    if child:
+        return child[:8]
+    return "subagent"
+
+
 def format_update_title(update: dict, su: str) -> str:
     if su == "user_message_chunk":
         text = user_message_chunk_text(update)
@@ -380,6 +1662,30 @@ def format_update_title(update: dict, su: str) -> str:
         return "📋 plan update"
     if su == "session_recap":
         return "📝 session recap"
+    if su == "subagent_spawned":
+        label = _subagent_label(update)
+        stype = update.get("subagent_type")
+        child = _subagent_child_id(update)
+        parts = [f"🐣 subagent spawned: {label}"]
+        if isinstance(stype, str) and stype.strip() and stype.strip() != label:
+            parts.append(f"[{stype.strip()}]")
+        if child:
+            parts.append(f"· {child[:8]}")
+        return " ".join(parts)
+    if su == "subagent_finished":
+        label = _subagent_label(update)
+        status = update.get("status") or "done"
+        if not isinstance(status, str):
+            status = str(status) if status else "done"
+        dur = format_duration_ms(_coerce_int(update.get("duration_ms")))
+        child = _subagent_child_id(update)
+        icon = "✓" if status in ("completed", "success", "ok", "done") else "■"
+        parts = [f"{icon} subagent finished ({status}): {label}"]
+        if dur:
+            parts.append(f"· {dur}")
+        if child:
+            parts.append(f"· {child[:8]}")
+        return " ".join(parts)
     return su
 
 
@@ -392,6 +1698,47 @@ def summarize_update(update: dict, su: str) -> str:
         if block.get("summary"):
             return block["summary"][:400]
         return ""
+    if su == "subagent_spawned":
+        bits: list[str] = []
+        desc = update.get("description")
+        if isinstance(desc, str) and desc.strip():
+            bits.append(desc.strip())
+        stype = update.get("subagent_type")
+        if isinstance(stype, str) and stype.strip():
+            bits.append(f"type={stype.strip()}")
+        model = update.get("model")
+        if isinstance(model, str) and model.strip():
+            bits.append(f"model={model.strip()}")
+        child = _subagent_child_id(update)
+        if child:
+            bits.append(f"child={child[:8]}")
+        ppid = update.get("parent_prompt_id")
+        if isinstance(ppid, str) and ppid:
+            bits.append(f"prompt={ppid[:12]}")
+        return " · ".join(bits)[:400]
+    if su == "subagent_finished":
+        bits = []
+        status = update.get("status")
+        if isinstance(status, str) and status:
+            bits.append(f"status={status}")
+        dur = format_duration_ms(_coerce_int(update.get("duration_ms")))
+        if dur:
+            bits.append(f"duration={dur}")
+        tc = _coerce_int(update.get("tool_calls"))
+        if tc is not None:
+            bits.append(f"tools={tc}")
+        turns = _coerce_int(update.get("turns"))
+        if turns is not None:
+            bits.append(f"turns={turns}")
+        child = _subagent_child_id(update)
+        if child:
+            bits.append(f"child={child[:8]}")
+        out = update.get("output")
+        if isinstance(out, str) and out.strip():
+            preview = _truncate_preview(out, limit=200) or ""
+            if preview:
+                bits.append(preview)
+        return " · ".join(bits)[:400]
     return ""
 
 
@@ -1570,12 +2917,84 @@ def build_timeline(sess_dir: Path, limit: int = 5000, hide_phases: bool = True) 
     return items
 
 
+def _subagent_chat_block(
+    update: dict,
+    su: str,
+    *,
+    description: str | None = None,
+    subagent_type: str | None = None,
+    model: str | None = None,
+) -> dict:
+    """Lightweight chat marker for spawn/finish (summary + child id only).
+
+    Optional ``description`` / ``subagent_type`` / ``model`` override the update
+    (used to fill finish gaps from a prior spawn).
+    """
+    # Work on a shallow copy so enrichment does not mutate the stream update
+    src = dict(update)
+    if description is not None:
+        src["description"] = description
+    if subagent_type is not None:
+        src["subagent_type"] = subagent_type
+    if model is not None:
+        src["model"] = model
+
+    child = _subagent_child_id(src)
+    title = format_update_title(src, su)
+    detail = summarize_update(src, su)
+    text = title
+    if detail:
+        # Avoid repeating the whole title when detail is mostly redundant
+        text = f"{title}\n{detail}" if detail not in title else title
+    # Cap block text so 87 children stay cheap to render
+    if len(text) > 600:
+        text = text[:599] + "…"
+    ppid = src.get("parent_prompt_id")
+    if not isinstance(ppid, str) or not ppid:
+        ppid = None
+    stype = src.get("subagent_type")
+    if not isinstance(stype, str) or not stype:
+        stype = None
+    desc = src.get("description")
+    if not isinstance(desc, str) or not desc:
+        desc = None
+    status = src.get("status")
+    if not isinstance(status, str) or not status:
+        status = None
+    model_out = src.get("model")
+    if not isinstance(model_out, str) or not model_out:
+        model_out = None
+    return {
+        "role": "subagent",
+        "text": text,
+        "kind": "spawn" if su == "subagent_spawned" else "finish",
+        "sessionUpdate": su,
+        "child_session_id": child,
+        "parent_prompt_id": ppid,
+        "subagent_type": stype,
+        "description": desc,
+        "model": model_out,
+        "status": status,
+        "duration_ms": _coerce_int(src.get("duration_ms")),
+        "tool_calls": _coerce_int(src.get("tool_calls")),
+        "output_preview": (
+            _truncate_preview(src.get("output"))
+            if su == "subagent_finished"
+            else None
+        ),
+        # Placeholder for optional full child embed (see build_chat_view)
+        "embedded": None,
+    }
+
+
 def build_chat_view(
     sess_dir: Path,
     limit: int | None = None,
     *,
     max_output_file_chars: int | None = None,
     full_detail: bool = True,
+    embed_child_chats: bool | None = None,
+    _embed_depth: int = 0,
 ) -> list[dict]:
     """Build readable chat + tool traces from updates.jsonl.
 
@@ -1584,12 +3003,23 @@ def build_chat_view(
     stream ends — never on the first status=completed (background handoffs).
 
     full_detail=True keeps full tool bodies for UI expand and exports.
+
+    Subagent spawn/finish become lightweight ``role=subagent`` markers (summary +
+    child id) so parent chat does not drop child work. Full child chat bodies are
+    **not** loaded by default (lazy — parents with 87 children stay cheap). Set
+    ``embed_child_chats=True`` or env ``GROK_ALT_EMBED_CHILD_CHATS=1`` to nest
+    ``build_chat_view(child_dir)`` under finish markers (depth-capped).
     """
     if limit is None:
         limit = CHAT_VIEW_MAX_LINES if CHAT_VIEW_MAX_LINES > 0 else None
     # iter_jsonl: None max_lines = no limit
     max_lines = limit if limit and limit > 0 else None
     file_cap = TOOL_FULL_CHARS if max_output_file_chars is None else max_output_file_chars
+    if embed_child_chats is None:
+        embed_child_chats = _env_flag_truthy("GROK_ALT_EMBED_CHILD_CHATS")
+    # Never re-embed recursively beyond one level (and never when depth already >0
+    # unless explicitly requested via env on the top-level call only).
+    do_embed = bool(embed_child_chats) and _embed_depth < 1
 
     messages: list[dict] = []
     buf_user: list[str] = []
@@ -1597,6 +3027,8 @@ def build_chat_view(
     # toolCallId -> {"start": update|None, "updates": [update, ...]}
     open_tools: dict[str, dict] = {}
     tool_order: list[str] = []  # preserve first-seen order for orphan flushes
+    # Finish markers inherit description/type from prior spawn (same child)
+    spawn_meta: dict[str, dict] = {}
 
     def flush_user():
         nonlocal buf_user
@@ -1630,6 +3062,60 @@ def build_chat_view(
             flush_tool(tid)
         open_tools.clear()
         tool_order.clear()
+
+    def emit_subagent_marker(update: dict, su: str) -> None:
+        # Keep open tools across subagent lifecycle (child is separate session).
+        flush_user()
+        flush_agent()
+        child = _subagent_child_id(update)
+        sid = update.get("subagent_id")
+        if not isinstance(sid, str) or not sid:
+            sid = None
+        if su == "subagent_spawned":
+            desc = update.get("description")
+            if not isinstance(desc, str) or not desc:
+                desc = None
+            stype = update.get("subagent_type")
+            if not isinstance(stype, str) or not stype:
+                stype = None
+            model = update.get("model") if isinstance(update.get("model"), str) else None
+            _remember_spawn_meta(
+                spawn_meta,
+                child=child,
+                sid=sid,
+                description=desc,
+                subagent_type=stype,
+                model=model,
+            )
+            block = _subagent_chat_block(update, su)
+        else:
+            prior = _lookup_spawn_meta(spawn_meta, child=child, sid=sid)
+            desc, stype, model = _enrich_finish_fields(update, prior)
+            block = _subagent_chat_block(
+                update,
+                su,
+                description=desc,
+                subagent_type=stype,
+                model=model,
+            )
+        # Optional full child embed (opt-in only — never default for large fan-out).
+        if do_embed and su == "subagent_finished":
+            child_id = block.get("child_session_id")
+            if isinstance(child_id, str) and child_id:
+                child_dir = resolve_session(child_id)
+                if child_dir is not None and child_dir.is_dir():
+                    try:
+                        block["embedded"] = build_chat_view(
+                            child_dir,
+                            limit=limit,
+                            max_output_file_chars=file_cap,
+                            full_detail=full_detail,
+                            embed_child_chats=False,
+                            _embed_depth=_embed_depth + 1,
+                        )
+                    except Exception:
+                        block["embedded"] = None
+        messages.append(block)
 
     for up in iter_jsonl(sess_dir / "updates.jsonl", max_lines=max_lines):
         if up.get("_parse_error"):
@@ -1679,6 +3165,8 @@ def build_chat_view(
                 tool_order.append(tid)
             open_tools[tid]["updates"].append(update)
             # Do NOT flush on status=completed — wait for turn_completed / next user / EOF
+        elif su in ("subagent_spawned", "subagent_finished"):
+            emit_subagent_marker(update, su)
         elif su == "turn_completed":
             flush_all_tools()
             flush_user()
@@ -2308,6 +3796,11 @@ def build_turn_bundle(
                 response_parts.append(t)
         elif role == "tool":
             tools.append(m)
+        elif role == "subagent":
+            # Keep child work visible in turn exports (summary marker only by default)
+            t = m.get("text") or ""
+            if t:
+                response_parts.append(t)
 
     timeline_lines: list[str] = []
     ev_limit = limit if limit and limit > 0 else None
@@ -2494,6 +3987,572 @@ def _unique_child_dir(parent: Path, name: str) -> Path:
         n += 1
 
 
+def child_export_folder_name(ref: SessionChildRef) -> str:
+    """``{title-or-type-slug}_{sid8}`` for nested child export folders."""
+    label = ref.description or ref.subagent_type or ref.title or "child"
+    sid8 = (ref.session_id or "unknown")[:8]
+    return f"{slugify(str(label), max_len=28, fallback='child')}_{sid8}"
+
+
+def _append_child_sessions_section(
+    md: str,
+    entries: list[dict],
+    *,
+    path_prefix: str = "children",
+) -> str:
+    """Insert a ``## Child sessions`` section with relative links into turn markdown.
+
+    Each entry: label, rel_path (under path_prefix), optional skipped/reason.
+    """
+    if not entries:
+        return md
+    lines = ["## Child sessions", ""]
+    for e in entries:
+        label = e.get("label") or e.get("session_id") or "child"
+        if e.get("skipped"):
+            reason = e.get("reason") or "skipped"
+            lines.append(f"- {label}: **skipped** ({reason})")
+            continue
+        rel = e.get("rel_path") or ""
+        if path_prefix and not rel.startswith(path_prefix):
+            link = f"{path_prefix}/{rel}".replace("//", "/")
+        else:
+            link = rel
+        lines.append(f"- [{label}](./{link})")
+        note = e.get("note")
+        if note:
+            lines.append(f"  - {note}")
+    lines.append("")
+    section = "\n".join(lines) + "\n"
+    if "## Response\n" in md:
+        return md.replace("## Response\n", section + "## Response\n", 1)
+    return md.rstrip() + "\n\n" + section
+
+
+def children_for_prompt(
+    sess_dir: Path,
+    prompt_index: int,
+    *,
+    graph: SessionGraph | None = None,
+    session_id: str | None = None,
+) -> list[SessionChildRef]:
+    """Children whose **spawn** falls in the given parent prompt turn (strict).
+
+    Association uses :func:`iter_subagent_markers` ``prompt_index`` (stream window
+    between this user prompt and the next) — the same ordering as
+    :func:`iter_prompt_turn_updates`. Only ``kind==\"spawn\"`` markers assign a
+    child to a turn; finish markers do not re-assign.
+
+    Does **not** attach unassigned / pre-prompt children (``prompt_index < 0``);
+    those belong only on full-chat mother ``children/`` via
+    :func:`unassigned_children_for_session` + ``attach_unassigned_children``.
+
+    When a :class:`SessionGraph` is available, refs reuse graph metadata
+    (path, cwd_key, status, …). Ghost / unresolved children still appear so
+    export can skip-with-note rather than crash.
+    """
+    if prompt_index < 0:
+        return []
+    sid = session_id or sess_dir.name
+    markers = iter_subagent_markers(sess_dir)
+    ordered_ids: list[str] = []
+    marker_by_id: dict[str, dict] = {}
+    for m in markers:
+        if m.get("kind") != "spawn":
+            continue
+        if m.get("prompt_index") != prompt_index:
+            continue
+        cid = m.get("child_session_id")
+        if not isinstance(cid, str) or not cid:
+            continue
+        if cid not in marker_by_id:
+            ordered_ids.append(cid)
+            marker_by_id[cid] = m
+
+    if not ordered_ids:
+        return []
+
+    graph_by_id: dict[str, SessionChildRef] = {}
+    if graph is None and sid:
+        try:
+            graph = build_session_graph()
+        except Exception:
+            graph = None
+    if graph is not None:
+        # Immediate + recursive: spawn edges attach to the spawning session id
+        for ref in get_children(graph, sid, recursive=True):
+            graph_by_id[ref.session_id] = ref
+
+    refs: list[SessionChildRef] = []
+    for cid in ordered_ids:
+        m = marker_by_id[cid]
+        if cid in graph_by_id:
+            refs.append(graph_by_id[cid])
+            continue
+        refs.append(
+            _light_child_ref_from_marker(cid, m, parent_id=sid, markers=markers)
+        )
+    return refs
+
+
+def child_prompt_assignments(sess_dir: Path) -> dict[str, int]:
+    """Map ``child_session_id`` → first spawn ``prompt_index`` in the parent stream.
+
+    Uses :func:`iter_subagent_markers`. ``prompt_index`` is ``-1`` when the spawn
+    occurred before any user prompt.
+    """
+    out: dict[str, int] = {}
+    for m in iter_subagent_markers(sess_dir):
+        if m.get("kind") != "spawn":
+            continue
+        cid = m.get("child_session_id")
+        if not isinstance(cid, str) or not cid or cid in out:
+            continue
+        pi = m.get("prompt_index")
+        try:
+            out[cid] = int(pi) if pi is not None else -1
+        except (TypeError, ValueError):
+            out[cid] = -1
+    return out
+
+
+def _light_child_ref_from_marker(
+    cid: str,
+    m: dict,
+    *,
+    parent_id: str,
+    markers: list[dict] | None = None,
+) -> SessionChildRef:
+    """Build a :class:`SessionChildRef` from a spawn marker + optional disk resolve."""
+    path = resolve_session(cid)
+    cwd_key = None
+    title = m.get("description") or cid
+    session_kind = None
+    updated_at = None
+    if path is not None:
+        cwd_key = path.parent.name
+        try:
+            fields = load_session_summary_fields(path)
+            title = (
+                fields.get("generated_title")
+                or fields.get("session_summary")
+                or title
+            )
+            session_kind = fields.get("session_kind")
+            updated_at = fields.get("updated_at") or fields.get("created_at")
+        except Exception:
+            pass
+    status = None
+    if markers:
+        for fm in markers:
+            if fm.get("kind") == "finish" and fm.get("child_session_id") == cid:
+                st = fm.get("status")
+                if isinstance(st, str) and st:
+                    status = st
+    return SessionChildRef(
+        session_id=cid,
+        cwd_key=cwd_key,
+        path=str(path) if path is not None else None,
+        title=title if isinstance(title, str) else cid,
+        session_kind=session_kind,
+        subagent_type=m.get("subagent_type"),
+        description=m.get("description"),
+        status=status,
+        parent_prompt_id=m.get("parent_prompt_id"),
+        duration_ms=m.get("duration_ms"),
+        tool_calls=m.get("tool_calls"),
+        updated_at=updated_at if isinstance(updated_at, str) else None,
+        edge_source="spawn",
+        immediate_parent_id=parent_id,
+    )
+
+
+def unassigned_children_for_session(
+    sess_dir: Path,
+    *,
+    graph: SessionGraph | None = None,
+    session_id: str | None = None,
+) -> list[SessionChildRef]:
+    """Children linked to the session but not assigned to any prompt window.
+
+    Includes spawns with ``prompt_index < 0`` (before the first user prompt) and
+    graph children with no non-negative spawn assignment. Used only for full-chat
+    mother ``children/`` (never single-turn ``d``; range defaults off).
+    """
+    sess_dir = Path(sess_dir)
+    sid = session_id or sess_dir.name
+    if graph is None:
+        try:
+            graph = build_session_graph()
+        except Exception:
+            graph = None
+
+    assigned = child_prompt_assignments(sess_dir)
+    assigned_ok = {c for c, pi in assigned.items() if isinstance(pi, int) and pi >= 0}
+
+    out: list[SessionChildRef] = []
+    seen: set[str] = set()
+    markers = iter_subagent_markers(sess_dir)
+
+    graph_by_id: dict[str, SessionChildRef] = {}
+    if graph is not None:
+        for ref in get_children(graph, sid, recursive=False):
+            graph_by_id[ref.session_id] = ref
+
+    # Spawns before any user prompt
+    for m in markers:
+        if m.get("kind") != "spawn":
+            continue
+        cid = m.get("child_session_id")
+        if not isinstance(cid, str) or not cid or cid in seen:
+            continue
+        try:
+            mpi = int(m.get("prompt_index")) if m.get("prompt_index") is not None else -1
+        except (TypeError, ValueError):
+            mpi = -1
+        if mpi >= 0:
+            continue
+        seen.add(cid)
+        if cid in graph_by_id:
+            out.append(graph_by_id[cid])
+        else:
+            out.append(
+                _light_child_ref_from_marker(cid, m, parent_id=sid, markers=markers)
+            )
+
+    # Graph children never seen as a prompt-window spawn
+    if graph is not None:
+        for ref in get_children(graph, sid, recursive=False):
+            cid = ref.session_id
+            if cid in seen or cid in assigned_ok:
+                continue
+            seen.add(cid)
+            out.append(ref)
+    return out
+
+
+def _write_child_fallback_markdown(
+    dest_dir: Path,
+    child_sess_dir: Path,
+    child_session_id: str,
+    *,
+    session_title: str | None = None,
+) -> Path:
+    """When full-chat export cannot run (no user turns), dump build_chat_view."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    title = session_title or child_session_id
+    try:
+        msgs = build_chat_view(
+            child_sess_dir,
+            full_detail=True,
+            max_output_file_chars=TOOL_FULL_CHARS,
+        )
+    except Exception as e:
+        msgs = []
+        err = f"{type(e).__name__}: {e}"
+        md = (
+            f"# Child session `{child_session_id}`\n\n"
+            f"- title: {title}\n"
+            f"- error reading chat: {err}\n"
+        )
+        path = dest_dir / "CHILD.md"
+        path.write_text(md, encoding="utf-8")
+        return path.resolve()
+
+    lines = [
+        f"# Child session: {title}",
+        "",
+        f"- session_id: `{child_session_id}`",
+        f"- path: `{child_sess_dir}`",
+        "",
+        "## Chat",
+        "",
+    ]
+    if not msgs:
+        lines.append("_(empty child session — no chat messages)_")
+    for m in msgs:
+        role = m.get("role") or "?"
+        text = m.get("text") or ""
+        lines.append(f"### {role}")
+        lines.append("")
+        lines.append(text if text else "_(empty)_")
+        lines.append("")
+    path = dest_dir / "CHILD.md"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    # Minimal INDEX so parent links stay uniform
+    (dest_dir / "INDEX.md").write_text(
+        f"# Child export — {child_session_id[:8]}\n\n"
+        f"- fallback chat dump: [`CHILD.md`](./CHILD.md)\n"
+        f"- note: no user turns for full-chat layout\n",
+        encoding="utf-8",
+    )
+    return path.resolve()
+
+
+def export_child_session_into(
+    dest_dir: Path,
+    child_session_id: str,
+    *,
+    cwd_key: str | None = None,
+    session_title: str | None = None,
+    copy_artifacts: bool = True,
+    require_complete: bool = True,
+    include_children: bool = True,
+    settle_seconds: float | None = 0.0,
+) -> dict:
+    """Write a nested child export under ``dest_dir`` (full-chat fidelity).
+
+    Reuses :func:`export_full_chat` / :func:`export_turns_batch` into ``dest_dir``
+    as the mother folder. Does **not** fail the parent: missing / unreadable
+    children return ``ok=False`` with a note (and a small SKIPPED/CHILD.md when
+    possible).
+
+    Returns dict: ok, missing, child_session_id, dest_dir, mother_dir,
+    markdown_paths, skipped, errors, error (optional), fallback_path (optional).
+    """
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    base: dict = {
+        "ok": False,
+        "missing": False,
+        "child_session_id": child_session_id,
+        "dest_dir": dest_dir.resolve(),
+        "mother_dir": dest_dir.resolve(),
+        "markdown_paths": [],
+        "skipped": [],
+        "errors": [],
+    }
+    child_path = resolve_session(child_session_id, cwd_key)
+    if child_path is None:
+        base["missing"] = True
+        base["error"] = "child session not found on disk"
+        skip_md = dest_dir / "SKIPPED.md"
+        skip_md.write_text(
+            f"# Child session missing\n\n"
+            f"- session_id: `{child_session_id}`\n"
+            f"- cwd_key: `{cwd_key or ''}`\n"
+            f"- reason: not found under sessions dir\n",
+            encoding="utf-8",
+        )
+        base["fallback_path"] = skip_md.resolve()
+        base["errors"].append({"error": base["error"]})
+        return base
+
+    title = session_title
+    if not title:
+        try:
+            fields = load_session_summary_fields(child_path)
+            title = fields.get("generated_title") or fields.get("session_summary")
+        except Exception:
+            title = None
+
+    try:
+        msgs = build_chat_view(child_path, full_detail=False)
+        n_user = sum(1 for m in msgs if m.get("role") == "user")
+    except Exception as e:
+        base["error"] = f"{type(e).__name__}: {e}"
+        base["errors"].append({"error": base["error"]})
+        try:
+            fp = _write_child_fallback_markdown(
+                dest_dir, child_path, child_session_id, session_title=title
+            )
+            base["fallback_path"] = fp
+            base["ok"] = True  # non-empty markdown present
+        except Exception as e2:
+            base["errors"].append({"error": f"fallback: {type(e2).__name__}: {e2}"})
+        return base
+
+    if n_user <= 0:
+        fp = _write_child_fallback_markdown(
+            dest_dir, child_path, child_session_id, session_title=title
+        )
+        base["ok"] = True
+        base["fallback_path"] = fp
+        base["markdown_paths"] = [fp]
+        return base
+
+    try:
+        result = export_full_chat(
+            child_path,
+            session_id=child_session_id,
+            session_title=title if isinstance(title, str) else None,
+            copy_artifacts=copy_artifacts,
+            require_complete=require_complete,
+            settle_seconds=0.0 if settle_seconds is None else settle_seconds,
+            dest_dir=dest_dir,
+            include_children=include_children,
+        )
+    except TurnIncompleteError as e:
+        # Should not raise from full chat (skips incomplete); treat as skip
+        base["error"] = str(e)
+        base["skipped"].append({"reason": "incomplete", "detail": str(e)})
+        try:
+            fp = _write_child_fallback_markdown(
+                dest_dir, child_path, child_session_id, session_title=title
+            )
+            base["fallback_path"] = fp
+            base["ok"] = True
+        except Exception:
+            pass
+        return base
+    except Exception as e:
+        base["error"] = f"{type(e).__name__}: {e}"
+        base["errors"].append({"error": base["error"]})
+        try:
+            fp = _write_child_fallback_markdown(
+                dest_dir, child_path, child_session_id, session_title=title
+            )
+            base["fallback_path"] = fp
+            base["ok"] = True
+        except Exception:
+            pass
+        return base
+
+    base["ok"] = True
+    base["missing"] = False
+    base["mother_dir"] = result.get("mother_dir") or dest_dir.resolve()
+    base["markdown_paths"] = list(result.get("markdown_paths") or [])
+    base["skipped"] = list(result.get("skipped") or [])
+    base["errors"] = list(result.get("errors") or [])
+    base["flat_md_paths"] = list(result.get("flat_md_paths") or [])
+    base["session_slug"] = result.get("session_slug")
+    # If require_complete skipped every turn, still leave INDEX; mark soft skip
+    if not base["markdown_paths"] and base["skipped"]:
+        base["soft_skip"] = True
+        base["reason"] = "all child turns incomplete or skipped"
+    return base
+
+
+def _export_child_refs_into(
+    children_root: Path,
+    refs: list[SessionChildRef],
+    *,
+    copy_artifacts: bool = True,
+    require_complete: bool = True,
+    include_children: bool = True,
+    assignment: dict[str, str] | None = None,
+) -> list[dict]:
+    """Export each ref under ``children_root``; write ``INDEX.md``; return entries.
+
+    Optional ``assignment`` maps ``child_session_id`` → label such as
+    ``\"unassigned\"`` (noted in INDEX and on each entry).
+    """
+    children_root = Path(children_root)
+    children_root.mkdir(parents=True, exist_ok=True)
+    assign_map = assignment or {}
+    entries: list[dict] = []
+    for ref in refs:
+        folder_name = child_export_folder_name(ref)
+        folder = _unique_child_dir(children_root, folder_name)
+        label = ref.description or ref.subagent_type or ref.title or ref.session_id[:8]
+        result = export_child_session_into(
+            folder,
+            ref.session_id,
+            cwd_key=ref.cwd_key,
+            session_title=ref.title or ref.description,
+            copy_artifacts=copy_artifacts,
+            require_complete=require_complete,
+            include_children=include_children,
+            settle_seconds=0.0,
+        )
+        rel_folder = folder.name
+        assign_label = assign_map.get(ref.session_id) or None
+        if result.get("missing"):
+            entries.append(
+                {
+                    "label": label,
+                    "session_id": ref.session_id,
+                    "rel_path": f"{rel_folder}/SKIPPED.md",
+                    "folder": rel_folder,
+                    "skipped": True,
+                    "reason": result.get("error") or "missing on disk",
+                    "dest_dir": folder.resolve(),
+                    "result": result,
+                    "assignment": assign_label,
+                }
+            )
+            continue
+        if result.get("soft_skip") and not result.get("markdown_paths"):
+            entries.append(
+                {
+                    "label": label,
+                    "session_id": ref.session_id,
+                    "rel_path": f"{rel_folder}/INDEX.md",
+                    "folder": rel_folder,
+                    "skipped": True,
+                    "reason": result.get("reason") or "incomplete",
+                    "dest_dir": folder.resolve(),
+                    "result": result,
+                    "assignment": assign_label,
+                }
+            )
+            continue
+        # Prefer INDEX.md link when present
+        if (folder / "INDEX.md").is_file():
+            rel_path = f"{rel_folder}/INDEX.md"
+        elif (folder / "CHILD.md").is_file():
+            rel_path = f"{rel_folder}/CHILD.md"
+        elif (folder / "SKIPPED.md").is_file():
+            rel_path = f"{rel_folder}/SKIPPED.md"
+        else:
+            rel_path = rel_folder
+        note = None
+        if result.get("fallback_path") and not result.get("markdown_paths"):
+            note = "fallback chat dump"
+        n_md = len(result.get("markdown_paths") or [])
+        if n_md:
+            note = f"{n_md} turn md" + (f"; {note}" if note else "")
+        if assign_label:
+            note = f"{assign_label}" + (f"; {note}" if note else "")
+        entries.append(
+            {
+                "label": label,
+                "session_id": ref.session_id,
+                "rel_path": rel_path,
+                "folder": rel_folder,
+                "skipped": False,
+                "note": note,
+                "dest_dir": folder.resolve(),
+                "result": result,
+                "assignment": assign_label,
+            }
+        )
+
+    n_unassigned = sum(1 for e in entries if e.get("assignment") == "unassigned")
+    idx_lines = [
+        "# Child sessions",
+        "",
+        f"- count: {len(entries)}",
+    ]
+    if n_unassigned:
+        idx_lines.append(
+            f"- unassigned / pre-prompt: {n_unassigned} "
+            f"(not tied to a parent turn window)"
+        )
+    idx_lines.extend(["", "## Index", ""])
+    for e in entries:
+        sid = e.get("session_id") or ""
+        sid8 = sid[:8] if sid else "?"
+        assign_tag = ""
+        if e.get("assignment") == "unassigned":
+            assign_tag = " **[unassigned]**"
+        if e.get("skipped"):
+            idx_lines.append(
+                f"- `{sid8}` — {e.get('label')}: **skipped** "
+                f"({e.get('reason') or 'n/a'}){assign_tag}"
+            )
+            if e.get("rel_path"):
+                idx_lines.append(f"  - note: [`{e['rel_path']}`](./{e['rel_path']})")
+        else:
+            idx_lines.append(
+                f"- [`{e.get('label')}`](./{e['rel_path']}) — `{sid8}`{assign_tag}"
+                + (f" ({e['note']})" if e.get("note") else "")
+            )
+    idx_lines.append("")
+    (children_root / "INDEX.md").write_text("\n".join(idx_lines), encoding="utf-8")
+    return entries
+
+
 def write_turn_export_into(
     turn_dir: Path,
     sess_dir: Path,
@@ -2504,6 +4563,8 @@ def write_turn_export_into(
     session_slug: str | None = None,
     copy_artifacts: bool = True,
     require_complete: bool = True,
+    include_children: bool = True,
+    graph: SessionGraph | None = None,
 ) -> Path:
     """Write one turn into ``turn_dir/`` as markdown + optional ``files/``.
 
@@ -2511,7 +4572,8 @@ def write_turn_export_into(
 
         turn_dir/
           {session_slug}_turn-NNN.md
-          files/   # artifacts when present
+          files/       # artifacts when present
+          children/    # nested child full-chat exports (when include_children)
 
     Returns the markdown path.
     """
@@ -2560,11 +4622,36 @@ def write_turn_export_into(
             md = md.replace("## Response\n", extra_md + "## Response\n", 1)
             bundle = {**bundle, "markdown": md, "copied_artifacts": copied}
 
+    md_body = bundle["markdown"]
+
+    # Nested children for this turn (strict spawn window). Never fail parent.
+    child_entries: list[dict] = []
+    if include_children:
+        try:
+            refs = children_for_prompt(
+                sess_dir, prompt_index, graph=graph, session_id=sid
+            )
+        except Exception:
+            refs = []
+        if refs:
+            try:
+                child_entries = _export_child_refs_into(
+                    turn_dir / "children",
+                    refs,
+                    copy_artifacts=copy_artifacts,
+                    require_complete=require_complete,
+                    include_children=include_children,
+                )
+            except Exception:
+                child_entries = []
+            if child_entries:
+                md_body = _append_child_sessions_section(md_body, child_entries)
+
     meta = (
         f"<!-- session={sid} prompt_index={prompt_index} "
         f"exported_from=grok-alt export_dir={turn_dir} -->\n\n"
     )
-    dest.write_text(meta + bundle["markdown"], encoding="utf-8")
+    dest.write_text(meta + md_body, encoding="utf-8")
     return dest.resolve()
 
 
@@ -2578,6 +4665,8 @@ def export_turn_to_file(
     copy_artifacts: bool = True,
     require_complete: bool = True,
     settle_seconds: float | None = None,
+    include_children: bool = True,
+    graph: SessionGraph | None = None,
 ) -> Path:
     """Export one turn under ~/grok-turn-exports (or GROK_ALT_TURN_EXPORT_DIR).
 
@@ -2586,7 +4675,8 @@ def export_turn_to_file(
         ~/grok-turn-exports/
           {title}_{sid8}_turn-NNN_{prompt-slug}/
             {title}_{sid8}_turn-NNN.md
-            files/   # optional artifacts
+            files/       # optional artifacts
+            children/    # nested child full-chat exports (include_children)
 
     If ``dest`` is a directory, the turn folder is created inside it (batch parent).
     If ``dest`` is a file path (legacy), parent dir is used as the turn folder and
@@ -2642,6 +4732,8 @@ def export_turn_to_file(
         session_slug=slug,
         copy_artifacts=copy_artifacts,
         require_complete=require_complete,
+        include_children=include_children,
+        graph=graph,
     )
 
 
@@ -2655,6 +4747,10 @@ def export_turns_batch(
     require_complete: bool = True,
     settle_seconds: float | None = None,
     batch_label: str | None = None,
+    dest_dir: Path | None = None,
+    include_children: bool = True,
+    attach_unassigned_children: bool = False,
+    graph: SessionGraph | None = None,
 ) -> dict:
     """Export several turns under one mother folder.
 
@@ -2669,9 +4765,20 @@ def export_turns_batch(
             {title}_{sid8}_turn-001_…/    # full detail per turn
               ….md
               files/
-            …
+            children/                     # unique children for included turns
+              INDEX.md                    # (+ unassigned when attach flag set)
+              {child_slug}_{sid8}/        # reuse export_full_chat into each
 
-    Returns dict: mother_dir, markdown_paths, flat_md_paths, skipped, errors.
+    When ``dest_dir`` is set, that path is used as the mother folder (no unique
+    name under TURN_EXPORT_DIR) — used by nested :func:`export_child_session_into`.
+
+    When ``attach_unassigned_children`` is True (full-chat only), children with
+    ``prompt_index < 0`` or graph-only links are written under mother
+    ``children/`` alongside turn-assigned kids (never on single-turn ``d``;
+    range export leaves this False).
+
+    Returns dict: mother_dir, markdown_paths, flat_md_paths, skipped, errors,
+    children_entries, children (summary for TUI notify).
     """
     import time
     from datetime import datetime as _dt
@@ -2688,9 +4795,13 @@ def export_turns_batch(
     lo, hi = indices[0] + 1, indices[-1] + 1
     stamp = _dt.now().strftime("%Y%m%d-%H%M%S")
     label = batch_label or f"turns-{lo:03d}-{hi:03d}_{stamp}"
-    mother_name = f"{slug}_{label}"
-    mother = _unique_child_dir(default_turn_export_dir(), mother_name)
-    mother.mkdir(parents=True, exist_ok=True)
+    if dest_dir is not None:
+        mother = Path(dest_dir)
+        mother.mkdir(parents=True, exist_ok=True)
+    else:
+        mother_name = f"{slug}_{label}"
+        mother = _unique_child_dir(default_turn_export_dir(), mother_name)
+        mother.mkdir(parents=True, exist_ok=True)
     # Flat “markdown only” copies of every exported turn (no artifact trees)
     flat_md_dir = mother / "all-turn-md-exports"
     flat_md_dir.mkdir(parents=True, exist_ok=True)
@@ -2708,6 +4819,11 @@ def export_turns_batch(
     flat_md_paths: list[Path] = []
     skipped: list[dict] = []
     errors: list[dict] = []
+    # prompt_index -> (turn_dir, md_path) for child-link patching
+    exported_turns: list[tuple[int, Path, Path]] = []
+    # Collect children per exported turn (strict association)
+    children_by_turn: dict[int, list[SessionChildRef]] = {}
+
     index_lines = [
         f"# Export batch — {slug}",
         "",
@@ -2735,6 +4851,7 @@ def export_turns_batch(
             except Exception:
                 pass
             tdir = _unique_child_dir(mother, turn_folder_name(slug, pi, prompt_preview))
+            # Children are written once at mother level (not duplicated per turn)
             md_path = write_turn_export_into(
                 tdir,
                 sess_dir,
@@ -2744,8 +4861,18 @@ def export_turns_batch(
                 session_slug=slug,
                 copy_artifacts=copy_artifacts,
                 require_complete=require_complete,
+                include_children=False,
+                graph=graph,
             )
             paths.append(md_path)
+            exported_turns.append((pi, tdir, md_path))
+            if include_children:
+                try:
+                    children_by_turn[pi] = children_for_prompt(
+                        sess_dir, pi, graph=graph, session_id=sid
+                    )
+                except Exception:
+                    children_by_turn[pi] = []
             # Non-detailed: same turn markdown only, collected in one folder
             flat_name = turn_markdown_name(slug, pi)
             flat_dest = flat_md_dir / flat_name
@@ -2779,6 +4906,145 @@ def export_turns_batch(
             errors.append({"prompt_index": pi, "error": f"{type(e).__name__}: {e}"})
             index_lines.append(f"- turn {pi + 1}: **error** ({type(e).__name__})")
 
+    # Mother-level children/ for all children linked to included (exported) turns
+    # plus optional unassigned / pre-prompt (full-chat only).
+    children_entries: list[dict] = []
+    unassigned_ids: list[str] = []
+    if include_children:
+        seen_child: set[str] = set()
+        ordered_refs: list[SessionChildRef] = []
+        # Map child_id -> list of 1-based turn numbers for index notes
+        child_turns: dict[str, list[int]] = {}
+        assignment: dict[str, str] = {}
+        for pi, refs in sorted(children_by_turn.items()):
+            for ref in refs:
+                child_turns.setdefault(ref.session_id, []).append(pi + 1)
+                if ref.session_id in seen_child:
+                    continue
+                seen_child.add(ref.session_id)
+                ordered_refs.append(ref)
+
+        if attach_unassigned_children:
+            try:
+                unassigned_refs = unassigned_children_for_session(
+                    sess_dir, graph=graph, session_id=sid
+                )
+            except Exception:
+                unassigned_refs = []
+            for ref in unassigned_refs:
+                if ref.session_id in seen_child:
+                    continue
+                seen_child.add(ref.session_id)
+                ordered_refs.append(ref)
+                assignment[ref.session_id] = "unassigned"
+                unassigned_ids.append(ref.session_id)
+
+        if ordered_refs:
+            try:
+                children_entries = _export_child_refs_into(
+                    mother / "children",
+                    ordered_refs,
+                    copy_artifacts=copy_artifacts,
+                    require_complete=require_complete,
+                    include_children=include_children,
+                    assignment=assignment or None,
+                )
+            except Exception as e:
+                errors.append({"error": f"children: {type(e).__name__}: {e}"})
+                children_entries = []
+
+            # Patch each parent turn markdown with ## Child sessions links
+            # (turn-assigned only — unassigned live on mother INDEX / children/)
+            entry_by_id = {
+                e["session_id"]: e for e in children_entries if e.get("session_id")
+            }
+            for pi, tdir, md_path in exported_turns:
+                refs = children_by_turn.get(pi) or []
+                if not refs:
+                    continue
+                turn_entries: list[dict] = []
+                for ref in refs:
+                    e = entry_by_id.get(ref.session_id)
+                    if not e:
+                        continue
+                    # Relative from turn folder to mother children/
+                    turn_entries.append(
+                        {
+                            "label": e.get("label") or ref.session_id[:8],
+                            "session_id": ref.session_id,
+                            "rel_path": f"../children/{e['rel_path']}",
+                            "skipped": e.get("skipped"),
+                            "reason": e.get("reason"),
+                            "note": e.get("note"),
+                        }
+                    )
+                if not turn_entries:
+                    continue
+                try:
+                    md_text = md_path.read_text(encoding="utf-8")
+                    # path_prefix empty: rel_path already includes ../children/
+                    patched = _append_child_sessions_section(
+                        md_text, turn_entries, path_prefix=""
+                    )
+                    md_path.write_text(patched, encoding="utf-8")
+                    # Keep flat copy in sync when present
+                    flat_name = turn_markdown_name(slug, pi)
+                    flat_dest = flat_md_dir / flat_name
+                    if flat_dest.is_file():
+                        try:
+                            flat_dest.write_text(patched, encoding="utf-8")
+                        except OSError:
+                            pass
+                except OSError:
+                    pass
+
+            index_lines.extend(
+                [
+                    "",
+                    "## Child sessions",
+                    "",
+                    f"- index: [`children/INDEX.md`](./children/INDEX.md)",
+                    f"- count: {len(children_entries)}",
+                ]
+            )
+            if unassigned_ids:
+                index_lines.append(
+                    f"- unassigned / pre-prompt: {len(unassigned_ids)} "
+                    f"(not tied to an exported turn window)"
+                )
+            index_lines.append("")
+            for e in children_entries:
+                sid_c = e.get("session_id") or ""
+                turns_note = ""
+                if sid_c in child_turns:
+                    turns_note = (
+                        f" (turn(s) {', '.join(str(t) for t in child_turns[sid_c])})"
+                    )
+                elif e.get("assignment") == "unassigned":
+                    turns_note = " (unassigned)"
+                if e.get("skipped"):
+                    index_lines.append(
+                        f"- `{sid_c[:8]}` — {e.get('label')}: **skipped** "
+                        f"({e.get('reason') or 'n/a'}){turns_note}"
+                    )
+                else:
+                    index_lines.append(
+                        f"- [`{e.get('label')}`](./children/{e['rel_path']}) "
+                        f"— `{sid_c[:8]}`{turns_note}"
+                    )
+
+    children_summary = {
+        "exported": [e for e in children_entries if not e.get("skipped")],
+        "skipped": [e for e in children_entries if e.get("skipped")],
+        "unassigned": list(unassigned_ids),
+        "children_dir": (
+            str((mother / "children").resolve())
+            if children_entries
+            else None
+        ),
+        "count": len(children_entries),
+    }
+
     index_lines.extend(
         [
             "",
@@ -2797,6 +5063,8 @@ def export_turns_batch(
         "skipped": skipped,
         "errors": errors,
         "session_slug": slug,
+        "children_entries": children_entries,
+        "children": children_summary,
     }
 
 
@@ -2808,8 +5076,15 @@ def export_full_chat(
     copy_artifacts: bool = True,
     require_complete: bool = True,
     settle_seconds: float | None = None,
+    dest_dir: Path | None = None,
+    include_children: bool = True,
+    graph: SessionGraph | None = None,
 ) -> dict:
-    """Export every user turn in the session (skips incomplete if require_complete)."""
+    """Export every user turn in the session (skips incomplete if require_complete).
+
+    Nested children: unique mother-level ``children/`` for all turn-assigned
+    spawns, plus unassigned / pre-prompt children under the same tree.
+    """
     from datetime import datetime as _dt
 
     msgs = build_chat_view(sess_dir, full_detail=False)
@@ -2826,6 +5101,10 @@ def export_full_chat(
         require_complete=require_complete,
         settle_seconds=settle_seconds,
         batch_label=f"full-chat_turns-001-{n:03d}_{stamp}",
+        dest_dir=dest_dir,
+        include_children=include_children,
+        attach_unassigned_children=True,
+        graph=graph,
     )
 
 
@@ -2839,8 +5118,14 @@ def export_turn_range(
     copy_artifacts: bool = True,
     require_complete: bool = True,
     settle_seconds: float | None = None,
+    dest_dir: Path | None = None,
+    include_children: bool = True,
+    graph: SessionGraph | None = None,
 ) -> dict:
-    """Export inclusive 0-based turn range [start_index, end_index]."""
+    """Export inclusive 0-based turn range [start_index, end_index].
+
+    Nested children use strict per-turn windows only (no unassigned attachment).
+    """
     from datetime import datetime as _dt
 
     if start_index < 0 or end_index < start_index:
@@ -2863,4 +5148,8 @@ def export_turn_range(
         require_complete=require_complete,
         settle_seconds=settle_seconds,
         batch_label=f"range-{lo:03d}-{hi:03d}_{stamp}",
+        dest_dir=dest_dir,
+        include_children=include_children,
+        attach_unassigned_children=False,
+        graph=graph,
     )

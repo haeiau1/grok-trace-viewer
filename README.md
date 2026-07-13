@@ -21,14 +21,15 @@ Grok remains the agent. grok-alt is a **read-only inspector** (plus optional tur
 
 | Capability | Description |
 |------------|-------------|
-| **Session browser** | Lists sessions under `~/.grok/sessions/`, filter with `/`, live-follow newest session for your cwd |
-| **Timeline** | Merged `events.jsonl` + `updates.jsonl` stream (turns, tools, permissions, …) |
-| **Chat** | Rebuilt conversation: user prompts, agent text, **one collapsible block per tool** with full args/results |
+| **Session browser** | Lists **root** sessions under `~/.grok/sessions/`; child/subagent sessions nest under their parent (expand with `o`/`Tab`) |
+| **Session nesting** | `subagent` / `subagent_resume` sessions hidden from the top-level list; parent meta shows kid counts; Timeline / Chat / Overview surface spawn & finish |
+| **Timeline** | Merged `events.jsonl` + `updates.jsonl` stream (turns, tools, permissions, **subagent** spawn/finish, …) |
+| **Chat** | Rebuilt conversation: user prompts, agent text, **one collapsible block per tool**, plus **subagent spawn/finish** rows (lazy-load child chat on expand) |
 | **Turn focus** | “Your prompts” list — select a turn to scroll there and **expand that turn’s tools** |
 | **Diffs** | Code edits for the **selected turn** (or session), per-file unified diffs |
-| **Overview** | Summary, models, event/update type counts |
+| **Overview** | Summary, models, event/update type counts, **Children** list from the session graph |
 | **Logs** | `~/.grok/logs/unified.jsonl` filtered to the selected session |
-| **Turn export (`d`)** | Markdown under `~/grok-turn-exports/` (Prompt / Trace / Response + optional artifact copies) — **only when the turn is finished** |
+| **Turn export (`d` / `D` / `y`)** | Markdown under `~/grok-turn-exports/` (Prompt / Trace / Response + optional artifacts); nests **`children/`** for subagent sessions — **only completed turns** |
 | **tmux side-by-side** | Left = TUI, right = real `grok`; `q` in the TUI can kill the whole session |
 | **Launch Grok** | `g` / `c` / `R` exit the TUI and exec Grok (standalone mode; in tmux prefer the right pane) |
 
@@ -168,9 +169,10 @@ grok-alt version
 | Key | Action |
 |-----|--------|
 | `↑` / `↓` | Move in focused list |
-| `Enter` | Activate selection (session / prompt / diff file) |
+| `Enter` | Activate selection (session / prompt / diff file); on a session, **open** it (parent or nested child) |
+| `o` / `Tab` | Toggle **expand/collapse** nested children under the focused parent in the session list (`Tab` on the list does not move pane focus) |
 | `1` … `5` | Timeline · Chat · Overview · Logs · Diffs |
-| `r` | Full refresh; resume live auto-select for cwd |
+| `r` | Full refresh; resume live auto-select for cwd (keeps expand state) |
 | `f` | Toggle **live follow** (default on; polls ~1.5s) |
 | `/` | Focus session filter |
 | `p` | Toggle phase events on Timeline |
@@ -178,7 +180,9 @@ grok-alt version
 | `e` / `x` | Expand/collapse focused tool |
 | `E` / `X` | Expand/collapse **all** tools |
 | `[` / `]` | Move tool focus in Chat |
-| `d` / `D` | **Export** selected turn (blocked if turn still running) |
+| `d` | **Export selected turn** only (blocked if that turn is still running) |
+| `D` | **Export full chat** — all completed turns → mother folder + per-turn folders |
+| `y` | **Export range** — modal for inclusive 1-based from/to turn numbers |
 | `g` | Exit TUI → `grok` (new session) |
 | `c` | Exit TUI → `grok -c` |
 | `R` | Exit TUI → `grok -r <selected-id>` |
@@ -188,8 +192,27 @@ grok-alt version
 ### Sessions & live follow
 
 - Sessions are discovered under `GROK_HOME` (default `~/.grok`) → `sessions/<url-encoded-cwd>/<uuid>/`.
-- With **live follow on** and no pin, the TUI prefers the **newest session for the current working directory**.
+- With **live follow on** and no pin, the TUI prefers the **newest root session for the current working directory**.
 - **Enter** on a session pins it (stops auto-jump). **`r`** clears the pin and refreshes.
+
+#### Nested child sessions (subagents)
+
+Grok spawns child work as separate sessions with `session_kind` **`subagent`** or **`subagent_resume`**. grok-alt builds a parent/child graph from spawn edges (`subagent_spawned` / `subagent_finished`) and optional `summary.parent_session_id`.
+
+| Behaviour | Detail |
+|-----------|--------|
+| **Top-level list** | **Roots only** by default — child sessions do **not** appear as flat peers |
+| **Kid counts** | Parent meta line shows `· N kids` when children exist |
+| **Expand** | `o` or `Tab` on a parent toggles nested rows (`▸` / `▾`); children use tree prefixes (`├ ` / `└ `) |
+| **Open a child** | `Enter` on a nested row selects that child session (full Timeline / Chat / … for the child) |
+| **Collapsed by default** | Expand state is kept across refresh; filter matches on a child auto-expand the path root → match |
+| **Large fan-out** | At most `GROK_ALT_SESSION_CHILD_CAP` children rendered per expanded parent (default **40**); select the **“show all N children”** row to uncap that parent |
+| **CLI `grok-alt list`** | Same roots-only view; parents with kids print `(+N children)`. Set `GROK_ALT_SHOW_ALL_SESSIONS=1` for a flat list of every session (debug; tags `[subagent]` / `[resume]`) |
+
+### Timeline tab
+
+- Merged stream from `events.jsonl` + `updates.jsonl`.
+- Subagent lifecycle events use category **`subagent`** (magenta) with spawn/finish titles (description, type, status, duration when present).
 
 ### Chat tab
 
@@ -200,6 +223,13 @@ grok-alt version
 - **Toolbar** — Expand all tools / Collapse all (in-place; avoids remount crashes)
 - **Tool rows** — click the **▶ title** (Collapsible) to open full detail: command, stdout (including terminal logs for long/background shells), file contents, greps, diffs, MCP payloads, etc.
 - Tool results are assembled **per `toolCallId` once the turn completes** (or you start a new user message), so background “task started” is not treated as the final result.
+- **Subagent rows** — parent chat inserts collapsible **spawn** / **finish** markers (purple). Summary only until you expand; expand **lazy-loads** that child’s chat (not all children up front). Footer notes how many subagent markers are present.
+- Optional power path: `GROK_ALT_EMBED_CHILD_CHATS=1` pre-embeds one level of child chat under finish markers in `build_chat_view` (default off — keeps large fan-out cheap).
+
+### Overview tab
+
+- Session summary, model, tokens, event/update type histograms.
+- **Children** section: immediate graph children (id, type, status, description, duration/tools when known) without reading each child’s `updates.jsonl`.
 
 ### Diffs tab
 
@@ -216,31 +246,43 @@ Writes under `GROK_ALT_TURN_EXPORT_DIR` (default `~/grok-turn-exports/`). Names 
 | **`D`** | **Full chat** — all completed turns |
 | **`y`** | **Range** — modal: 1-based from/to turn numbers |
 
+When the parent turn (or full chat) spawned subagents, exports also write nested **`children/`** folders (full-chat fidelity per child) and a **`## Child sessions`** section with relative links in the parent markdown. Missing children get a `SKIPPED.md` note and do **not** fail the parent export.
+
 **Single turn** layout:
 
 ```text
 {title}_{sid8}_turn-NNN_{prompt-slug}/
-  {title}_{sid8}_turn-NNN.md
+  {title}_{sid8}_turn-NNN.md   # Prompt / Trace / Response + ## Child sessions links
   files/                         # optional artifacts (terminal logs, downloads, …)
+  children/                      # only if this turn spawned subagents
+    INDEX.md
+    {child-label}_{sid8}/        # nested full-chat export of that child
+      …
 ```
 
-**Full chat / range** layout (mother folder + one child per turn + flat md pack):
+Children are assigned by **spawn** in that turn’s prompt window only. Spawns before the first user prompt are **not** attached to single-turn `d` exports.
+
+**Full chat / range** layout (mother folder + one folder per turn + flat md pack + mother-level children):
 
 ```text
 {title}_{sid8}_full-chat_turns-001-0NN_<timestamp}/   # or …_range-AAA-BBB_<timestamp>/
-  INDEX.md
-  all-turn-md-exports/              # all turn .md copies only (no files/ trees)
+  INDEX.md                       # includes ## Child sessions index
+  children/                      # all child sessions for this export
+    INDEX.md                     # unassigned / pre-prompt kids listed here too (full-chat)
+    {child-label}_{sid8}/
+      …
+  all-turn-md-exports/           # all turn .md copies only (no files/ trees)
     {title}_{sid8}_turn-001.md
     {title}_{sid8}_turn-002.md
     …
-  {title}_{sid8}_turn-001_{prompt-slug}/   # full detail per turn
-    {title}_{sid8}_turn-001.md
+  {title}_{sid8}_turn-001_{prompt-slug}/
+    {title}_{sid8}_turn-001.md   # links to ../children/…
     files/
   {title}_{sid8}_turn-002_…/
     …
 ```
 
-Markdown sections per turn: **Prompt**, **Trace** (tools + optional timeline/file changes), **Response**.
+Markdown sections per turn: **Prompt**, **Trace** (tools + optional timeline/file changes), **Response**, plus **Child sessions** when applicable.
 
 **v2 rule:** if a turn is still in progress (no `turn_completed` and no later user prompt yet), that turn is **blocked / skipped** (single-turn export warns and aborts; batch exports skip incomplete turns and list them in `INDEX.md`). After `turn_completed`, a short settle delay (`GROK_ALT_TURN_SETTLE_SECONDS`, default `1`) allows late log flushes.
 
@@ -267,6 +309,8 @@ Override Grok’s data root with `GROK_HOME`.
 
 ## Environment variables
 
+Truthy flags accept `1` / `true` / `yes` / `on` (case-insensitive).
+
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `GROK_ALT_HOME` | Parent of `bin/` (resolved through symlinks) | Install / package root |
@@ -276,10 +320,18 @@ Override Grok’s data root with `GROK_HOME`.
 | `GROK_ALT_TMUX_SESSION` | `grok-alt` | tmux session name |
 | `GROK_ALT_KILL_TMUX_ON_QUIT` | `1` | `q` kills that tmux session when running inside it |
 | `GROK_ALT_POLL_INTERVAL` | `1.5` | Live-follow poll seconds |
+| `GROK_ALT_SHOW_ALL_SESSIONS` | off | Flat list of **all** sessions (roots + children) in TUI sidebar and `grok-alt list` — debug |
+| `GROK_ALT_SESSION_CHILD_CAP` | `40` | Max nested children rendered per expanded parent in the sidebar (select “show all” to uncap one parent) |
+| `GROK_ALT_EMBED_CHILD_CHATS` | off | When building chat view, pre-embed one level of child messages under finish markers (default is lazy expand in the TUI only) |
 | `GROK_ALT_TURN_EXPORT_DIR` | `~/grok-turn-exports` | Turn export destination |
 | `GROK_ALT_TURN_SETTLE_SECONDS` | `1` | Wait after turn complete before export |
 | `GROK_ALT_TOOL_FULL_CHARS` | `2000000` | Per-section body ceiling (UI + export) |
 | `GROK_ALT_TOOL_FULL_LINES` | `500000` | Per-section line ceiling |
+| `GROK_ALT_TOOL_EXPORT_CHARS` | same as full | Export body char ceiling (back-compat alias) |
+| `GROK_ALT_TOOL_EXPORT_LINES` | same as full | Export body line ceiling (back-compat alias) |
+| `GROK_ALT_TOOL_PREVIEW_CHARS` | `3500` | Legacy short preview char cap |
+| `GROK_ALT_TOOL_PREVIEW_LINES` | `24` | Legacy short preview line cap |
+| `GROK_ALT_DIFF_CONTEXT_LINES` | `4` | Unified-diff context lines |
 | `GROK_ALT_CHAT_VIEW_MAX_LINES` | `0` (unlimited) | Cap on `updates.jsonl` lines when building chat |
 | `XDG_BIN_HOME` | `~/.local/bin` | Symlink target for install.sh |
 
@@ -314,6 +366,8 @@ grok-alt/
 | Export blocked | Wait for the turn to finish; status explains in-progress; then `d` |
 | Stuck on old tmux layout | `tmux kill-session -t grok-alt` then `grok-alt tmux` again |
 | Wrong session auto-selected | Pin with Enter on the right session; or `f` off live follow |
+| Child/subagent missing from list | Expected — nested under parent; `o`/`Tab` to expand, or `GROK_ALT_SHOW_ALL_SESSIONS=1` for flat debug list |
+| Only first N kids under a parent | Fan-out cap (`GROK_ALT_SESSION_CHILD_CAP`, default 40); select **show all N children** |
 | TUI crash on timeline | Update to latest v2 (Rich markup escape + chat ID generation); press `r` |
 
 ---
@@ -327,6 +381,7 @@ grok-alt/
 5. **PATH/symlink install reliability** for the left pane.
 6. **`q` ends the tmux companion session** (configurable).
 7. **Crash hardening** — list refresh IDs, RichLog escaping, safer chat remounts, lighter live session index.
+8. **Session nesting** — subagent / resume children under parents (`o`/`Tab`); Timeline / Chat / Overview surface spawn & finish; exports nest `children/`.
 
 ---
 

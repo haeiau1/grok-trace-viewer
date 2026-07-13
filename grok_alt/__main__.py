@@ -27,15 +27,39 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.mode == "list":
+        import os
+
         from . import core
 
-        sessions = core.list_sessions()
+        # Roots only by default; GROK_ALT_SHOW_ALL_SESSIONS=1 → flat debug list.
+        show_all = os.environ.get("GROK_ALT_SHOW_ALL_SESSIONS", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        sessions = core.list_sessions_for_ui(show_all=show_all if show_all else None)
         for s in sessions[:40]:
+            title = (s.get("title") or "(untitled)")[:50]
+            suffix = ""
+            if show_all:
+                kind = s.get("session_kind")
+                if kind == "subagent":
+                    suffix = "  [subagent]"
+                elif kind == "subagent_resume":
+                    suffix = "  [resume]"
+                elif kind:
+                    suffix = f"  [{kind}]"
+            else:
+                cc = int(s.get("child_count") or 0)
+                if cc > 0:
+                    suffix = f"  (+{cc} children)"
             print(
                 f"{s['id'][:8]}…  {(s.get('updated_at') or '')[:19]:19}  "
-                f"{(s.get('title') or '(untitled)')[:50]}"
+                f"{title}{suffix}"
             )
-        print(f"\n{len(sessions)} sessions under {core.SESSIONS_DIR}")
+        label = "sessions (all)" if show_all else "root sessions"
+        print(f"\n{len(sessions)} {label} under {core.SESSIONS_DIR}")
         return 0
 
     if args.mode == "tmux":
